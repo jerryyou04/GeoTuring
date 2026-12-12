@@ -12,10 +12,14 @@ import (
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 )
 
-func New(cfg config.Config) *http.Server {
+func New(cfg config.Config, sockets http.Handler) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/socket.io/", sockets)
+	mux.Handle("/socket.io", sockets)
+	mux.Handle("/", NewHandler(cfg.FrontendOrigin))
 	return &http.Server{
 		Addr:              net.JoinHostPort("", cfg.Port),
-		Handler:           NewHandler(cfg.FrontendOrigin),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -39,8 +43,8 @@ func NewHandler(frontendOrigin string) http.Handler {
 }
 
 // Serve stops accepting connections on cancellation and lets active HTTP
-// requests finish within shutdownTimeout. Future upgraded socket connections
-// will need their own draining and shutdown lifecycle.
+// requests finish within shutdownTimeout. The socket server is registered
+// separately for shutdown because upgraded connections are no longer HTTP.
 func Serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration) error {
 	serveErr := make(chan error, 1)
 	go func() {

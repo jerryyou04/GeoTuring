@@ -9,6 +9,7 @@ import (
 // Update is one ordered batch for the internal consumer. Events and AI
 // contain private metadata and must never be forwarded directly to clients.
 type Update struct {
+	Revision   uint64
 	Events     []game.Event
 	Phase      game.Phase
 	Deliveries []Delivery

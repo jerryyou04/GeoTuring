@@ -45,10 +45,10 @@ func normalizePlayer(p Player) (Player, error) {
 	}
 	switch p.Kind {
 	case Human:
-		if p.Location == nil || !p.Location.Pin.valid() || p.Model != "" {
+		if p.Location == nil || !p.Location.Pin.Valid() || p.Model != "" {
 			return Player{}, errors.New("game: invalid human participant")
 		}
-		location := p.Location.rough()
+		location := p.Location.Rough()
 		p.Location = &location
 	case AI:
 		if !p.Model.valid() || p.Location != nil {

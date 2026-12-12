@@ -15,20 +15,20 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 		{
 			name: "defaults",
 			want: Config{Port: "3001", FrontendOrigin: "http://localhost:5173", LogLevel: slog.LevelInfo,
-				ShutdownTimeout: 10 * time.Second, MaxSessions: 10000, ResultRetention: 30 * time.Second},
+				ShutdownTimeout: 10 * time.Second, MaxSessions: 10000, ResultRetention: 30 * time.Second, MaxConnections: 25000},
 		},
 		{
 			name: "environment overrides",
 			env: map[string]string{"PORT": " 8080 ", "FRONTEND_URL": "https://geoturing.com", "LOG_LEVEL": "debug",
-				"SHUTDOWN_TIMEOUT": "2s", "MAX_SESSIONS": " 123 ", "RESULT_RETENTION": "2m"},
+				"SHUTDOWN_TIMEOUT": "2s", "MAX_SESSIONS": " 123 ", "RESULT_RETENTION": "2m", "MAX_CONNECTIONS": "45"},
 			want: Config{Port: "8080", FrontendOrigin: "https://geoturing.com", LogLevel: slog.LevelDebug,
-				ShutdownTimeout: 2 * time.Second, MaxSessions: 123, ResultRetention: 2 * time.Minute},
+				ShutdownTimeout: 2 * time.Second, MaxSessions: 123, ResultRetention: 2 * time.Minute, MaxConnections: 45},
 		},
 		{
 			name: "wildcard origin and empty default",
 			env:  map[string]string{"PORT": " ", "FRONTEND_URL": "*"},
 			want: Config{Port: "3001", FrontendOrigin: "*", LogLevel: slog.LevelInfo,
-				ShutdownTimeout: 10 * time.Second, MaxSessions: 10000, ResultRetention: 30 * time.Second},
+				ShutdownTimeout: 10 * time.Second, MaxSessions: 10000, ResultRetention: 30 * time.Second, MaxConnections: 25000},
 		},
 	}
 	for _, tt := range tests {
@@ -63,6 +63,8 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"LOG_LEVEL", "verbose"},
 		{"SHUTDOWN_TIMEOUT", "0s"},
 		{"MAX_SESSIONS", "0"},
+		{"MAX_CONNECTIONS", "0"},
+		{"MAX_CONNECTIONS", "invalid"},
 		{"MAX_SESSIONS", "1.5"},
 		{"RESULT_RETENTION", "-1s"},
 		{"RESULT_RETENTION", "30"},

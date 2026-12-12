@@ -1,0 +1,169 @@
+// Exercise the same client library and event names used by frontend/src/main.tsx.
+const assert = require("node:assert/strict");
+const { createRequire } = require("node:module");
+const path = require("node:path");
+const frontend = createRequire(path.resolve(__dirname, "../../../../frontend/package.json"));
+const { io } = frontend("socket.io-client");
+const [url, origin] = process.argv.slice(2);
+const sockets = [];
+const location = { lat: 43.66, lng: -79.35, region: "Ontario", country: "Canada" };
+
+function wait(socket, name, test = () => true) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off(name, handler);
+      reject(Error("timeout waiting for " + name + " on " + socket.player));
+    }, 5500);
+    function handler(data) {
+      if (!test(data)) return;
+      clearTimeout(timer);
+      socket.off(name, handler);
+      resolve(data);
+    }
+    socket.on(name, handler);
+  });
+}
+async function connect(player, transports) {
+  const socket = io(url, { transports, tryAllTransports: true, autoConnect: false,
+    forceNew: true, reconnection: false, extraHeaders: {Origin:origin} });
+  sockets.push(socket);
+  socket.player = player;
+  socket.received = [];
+  socket.onAny((name, data) => socket.received.push({ name, data }));
+  const ready = wait(socket, "connected");
+  socket.connect();
+  assert.equal((await ready).socketId, socket.id);
+  assert.equal(socket.io.engine.transport.name, transports[0]);
+  const clock = await socket.timeout(2000).emitWithAck("clock:sync", {});
+  assert.ok(Math.abs(Date.now() - clock.serverNow) < 2000);
+  return socket;
+}
+async function send(socket, sessionId, id, text, requestId = id) {
+  return socket.timeout(3000).emitWithAck("chat:message", {
+    sessionId, text, clientMessageId: id, requestId,
+    playerId: "ignored-field",
+  });
+}
+async function run() {
+  const a = await connect("player-A", ["websocket", "polling"]);
+  const b = await connect("player-B", ["polling"]);
+  const missing = wait(a, "session:resume_failed");
+  a.emit("session:resume", {playerId:a.player});
+  assert.equal((await missing).reason, "not_found");
+
+  const invalid = wait(a, "queue:error");
+  a.emit("queue:join", {playerId:a.player, location:{lat:null,lng:42}});
+  assert.equal((await invalid).code, "location_required");
+  const created = Promise.all([wait(a,"session:created"), wait(b,"session:created")]);
+  const start = Promise.all([wait(a,"turn:update"),wait(b,"turn:update")]);
+  const searching = wait(a,"queue:status", state => state.status === "searching");
+  a.emit("queue:join", {playerId:a.player, location});
+  await searching;
+  b.emit("queue:join", {playerId:b.player, location});
+  const [x, y] = await created;
+  const sessionId = x.sessionId;
+  assert.match(sessionId, /^[a-z0-9]{4,40}$/i);
+  assert.equal(y.sessionId, sessionId);
+  assert.equal(x.chatEndsAt-x.chatStartsAt,135000);
+  assert.equal(x.chatSeconds,135);
+  const [ta, tb] = await start;
+  assert.notEqual(ta.currentTurn, tb.currentTurn);
+  assert.equal(ta.turnEndsAt,tb.turnEndsAt);
+  assert.equal(ta.required,2);
+  const [first, second] = ta.currentTurn === "player" ? [a,b] : [b,a];
+  const premature = wait(first,"guess:error");
+  first.emit("round:lock",{sessionId});
+  assert.equal((await premature).code, "not_ready");
+  const bad = wait(second,"chat:error");
+  const rejected = await send(second,sessionId,"no","wrong seat");
+  assert.equal(rejected.ok,false);
+  assert.equal(rejected.code,"not_your_turn");
+  assert.equal((await bad).requestId,"no");
+  let original;
+  for (let i=0; i<4; ++i) {
+    const [author,other] = i%2 ? [second,first] : [first,second];
+    const incoming = wait(other,"partner:message");
+    const advanced = wait(other,"turn:update", t => t.currentTurn === "player");
+    const response = await send(author,sessionId,"client"+i,"  hi "+i+"  ");
+    assert.equal(response.ok,true);
+    assert.equal(response.requestId,"client"+i);
+    assert.equal(response.message.clientMessageId,"client"+i);
+    assert.equal(response.message.author,"player");
+    assert.equal(response.message.text,"hi "+i);
+    const partner = (await incoming).message;
+    assert.equal(partner.id,response.message.id);
+    assert.equal(partner.author,"partner");
+    assert.ok(!("clientMessageId" in partner));
+    const counts = (await advanced).counts;
+    assert.equal(counts.player+counts.partner,i+1);
+    if (!i) original=response.message;
+  }
+
+  const intruder = await connect("player-C",["websocket"]);
+  const denied = wait(intruder,"session:resume_failed");
+  intruder.emit("session:resume",{sessionId,playerId:intruder.player});
+  assert.equal((await denied).reason,"not_found");
+  assert.equal((await send(intruder,sessionId,"fake","hello")).ok,false);
+
+  const replacement = await connect(first.player,["websocket"]);
+  const removed = wait(first,"session:superseded");
+  const resumed = wait(replacement,"session:resumed");
+  replacement.emit("session:resume",{playerId:first.player});
+  assert.equal((await removed).sessionId,sessionId);
+  const snapshot = await resumed;
+  assert.equal(snapshot.messages.length,4);
+  assert.deepEqual(snapshot.messages[0],original);
+  assert.equal(snapshot.messages[1].clientMessageId,undefined);
+  assert.equal(snapshot.turnState.currentTurn,"player");
+  const reclaim = wait(first,"session:resume_failed");
+  first.emit("session:resume",{sessionId,playerId:first.player});
+  assert.equal((await reclaim).reason,"superseded");
+  assert.equal((await send(first,sessionId,"stale","late")).ok,false);
+  const locks = Promise.all([wait(replacement,"round:locked"),wait(second,"round:locked")]);
+  second.emit("round:lock",{sessionId});
+  const [lock1,lock2] = await locks;
+  assert.equal(lock1.guessEndsAt,lock2.guessEndsAt);
+  assert.match(lock2.message,/^You locked/);
+  const retry = await send(replacement,sessionId,"client0","different","after-lock");
+  assert.equal(retry.requestId,"after-lock");
+  assert.deepEqual(retry.message,original);
+  assert.equal(second.received.filter(e => e.name==="partner:message").length,2);
+  const result = wait(replacement,"session:result");
+  replacement.emit("guess:submit",{sessionId,identityGuess:"Human",locationGuess:{lat:43.7,lng:-79.3}});
+  const early = await result;
+  assert.equal(early.opponentPending,true);
+  assert.equal(early.opponentGuess,null);
+  assert.equal(early.score.round.earned,1);
+  assert.equal(early.distanceKm,0);
+  assert.equal(early.actual.lat,43.7);
+  assert.equal(early.actual.lng,-79.3);
+  assert.equal(early.actual.participantType,"Human");
+  assert.equal(early.guess.locationPlaceStatus,"unavailable");
+  assert.ok(!second.received.some(e=>e.name==="session:result"));
+
+  replacement.disconnect();
+  const final = await connect(first.player,["polling"]);
+  const rejoined = wait(final,"session:resumed");
+  const replay = wait(final,"session:result");
+  final.emit("session:resume",{sessionId,playerId:first.player});
+  const restored = await rejoined;
+  assert.equal(restored.submitted,true);
+  assert.equal(restored.chatLocked,true);
+  assert.equal(restored.finalGuessEndsAt,lock1.guessEndsAt);
+  assert.deepEqual(await replay,early);
+  const fill = wait(final,"opponent:guess");
+  const last = wait(second,"session:result");
+  second.emit("guess:submit",{sessionId,identityGuess:"AI",modelFamilyGuess:"Claude"});
+  const complete = await last;
+  assert.equal(complete.correctIdentity,false);
+  assert.equal(complete.opponentPending,false);
+  assert.equal(complete.opponentGuess.identityGuess,"Human");
+  assert.equal((await fill).opponentGuess.modelFamilyGuess,"Claude");
+  const recovery = await connect(second.player,["websocket"]);
+  const retained = wait(recovery,"session:result");
+  recovery.emit("session:resume",{sessionId,playerId:second.player});
+  assert.deepEqual(await retained,complete);
+  console.log("Socket.IO round passed with WebSocket, polling, retry, supersession, private reveal and completed recovery");
+}
+run().catch(error => {console.error(error);process.exitCode=1;})
+  .finally(() => sockets.forEach(socket=>socket.disconnect()));

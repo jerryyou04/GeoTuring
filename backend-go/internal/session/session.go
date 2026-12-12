@@ -37,8 +37,10 @@ type request struct {
 }
 
 type response struct {
-	view game.View
-	err  error
+	view     game.View
+	revision uint64
+	message  game.Message
+	err      error
 }
 
 func (s *Session) ID() string            { return s.id }
@@ -54,10 +56,24 @@ func (s *Session) Apply(ctx context.Context, cmd game.Command) error {
 	return s.call(request{ctx: ctx, cmd: cmd}).err
 }
 
+// SendMessage returns the authoritative message for this send or retry.
+// The transport can acknowledge it before it forwards the next turn update.
+func (s *Session) SendMessage(ctx context.Context, cmd game.SendMessage) (game.Message, error) {
+	r := s.call(request{ctx: ctx, cmd: cmd})
+	return r.message, r.err
+}
+
 // View returns a detached reconnect snapshot in the same order as commands.
 func (s *Session) View(ctx context.Context, id game.PlayerID) (game.View, error) {
+	v, _, err := s.Snapshot(ctx, id)
+	return v, err
+}
+
+// Snapshot returns the last included update revision. A reconnecting client
+// should receive only updates strictly newer than its snapshot.
+func (s *Session) Snapshot(ctx context.Context, id game.PlayerID) (game.View, uint64, error) {
 	r := s.call(request{ctx: ctx, viewer: id, read: true})
-	return r.view, r.err
+	return r.view, r.revision, r.err
 }
 
 func (s *Session) call(req request) response {

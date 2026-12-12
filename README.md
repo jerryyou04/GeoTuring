@@ -47,10 +47,11 @@ shared session state and coordination between Socket.IO servers.
 
 ## Go backend development
 
-The [Go backend](backend-go/README.md) includes a game engine and a concurrent
-session manager for human and simulated AI rounds. Its HTTP server on port `3001` still serves
-health checks only. Keep the frontend and production deployment connected to
-the Node backend in `backend/`. Go development requires Go 1.27 or newer.
+The [Go backend](backend-go/README.md) can run live two-human rounds on
+port `3001` using the existing Socket.IO client. See the [local play
+instructions](backend-go/README.md#play-a-local-human-round) to opt in.
+Production and the default frontend configuration still use the Node backend
+in `backend/`. Go development requires Go 1.27 or newer.
 
 ## Run locally
 
@@ -147,7 +148,7 @@ backend/
   test/        Backend regression tests
 backend-go/
   cmd/server/  Go HTTP server entry point
-  internal/    Configuration, HTTP lifecycle, game engine, and session owners
+  internal/    Configuration, HTTP, real-time transport, game rules, and sessions
 frontend/
   src/         React screens, maps, styles, and browser storage
   test/        Frontend configuration, map, and storage regression tests

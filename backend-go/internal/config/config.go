@@ -17,6 +17,7 @@ type Config struct {
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 	MaxSessions     int
+	MaxConnections  int
 	ResultRetention time.Duration
 }
 
@@ -66,6 +67,10 @@ func load(getenv func(string) string) (Config, error) {
 	cfg.ResultRetention, err = time.ParseDuration(value("RESULT_RETENTION", "30s"))
 	if err != nil || cfg.ResultRetention <= 0 {
 		return Config{}, fmt.Errorf("RESULT_RETENTION must be a positive duration, such as 30s")
+	}
+	cfg.MaxConnections, err = strconv.Atoi(value("MAX_CONNECTIONS", "25000"))
+	if err != nil || cfg.MaxConnections < 1 {
+		return Config{}, fmt.Errorf("MAX_CONNECTIONS must be a positive integer")
 	}
 	return cfg, nil
 }

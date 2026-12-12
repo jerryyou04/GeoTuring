@@ -66,18 +66,18 @@ func FuzzCoordinates(f *testing.F) {
 	f.Fuzz(func(t *testing.T, lat, lng, x, y float64) {
 		src, dst := Pin{lat, lng}, Pin{x, y}
 		guess := Guess{Identity: Human, Pin: &dst}.normalized()
-		if (guess.Pin != nil) != dst.valid() {
+		if (guess.Pin != nil) != dst.Valid() {
 			t.Fatal("invalid pin handling")
 		}
-		if !src.valid() || !dst.valid() {
+		if !src.Valid() || !dst.Valid() {
 			return
 		}
 		d := distanceKM(src, dst)
 		if math.IsNaN(d) || d < 0 || d > math.Pi*6371+1e-6 || math.Abs(d-distanceKM(dst, src)) > 1e-6 {
 			t.Fatalf("invalid distance %v", d)
 		}
-		rough := Location{Pin: src}.rough()
-		if !rough.Pin.valid() || rough.rough() != rough {
+		rough := Location{Pin: src}.Rough()
+		if !rough.Pin.Valid() || rough.Rough() != rough {
 			t.Fatal("unstable rough location")
 		}
 		s := score(guess, Player{Kind: Human, Location: &rough})

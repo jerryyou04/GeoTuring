@@ -6,7 +6,8 @@ type Pin struct {
 	Lat, Lng float64
 }
 
-func (p Pin) valid() bool {
+// Valid reports whether both coordinates are finite and in range.
+func (p Pin) Valid() bool {
 	return p.Lat >= -90 && p.Lat <= 90 && p.Lng >= -180 && p.Lng <= 180
 }
 
@@ -15,8 +16,9 @@ type Location struct {
 	Region, Country string
 }
 
-// Only actual locations are coarsened. A player's guess retains full precision.
-func (l Location) rough() Location {
+// Rough returns a location safe to keep in the waiting queue and game.
+// A player's guess retains full precision.
+func (l Location) Rough() Location {
 	l.Lat = roundJS(l.Lat*10) / 10
 	l.Lng = roundJS(l.Lng*10) / 10
 	l.Region = cleanText(l.Region, 80)

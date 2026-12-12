@@ -10,12 +10,13 @@ import (
 // The owner is private to run. Neither a Session handle nor a retained update
 // keeps a reference to the engine after the owner exits.
 type owner struct {
-	manager *Manager
-	session *Session
-	engine  *game.Game
-	expires time.Time
-	task    game.AITask
-	cancel  context.CancelFunc
+	revision uint64
+	manager  *Manager
+	session  *Session
+	engine   *game.Game
+	expires  time.Time
+	task     game.AITask
+	cancel   context.CancelFunc
 }
 
 func (m *Manager) run(s *Session, g *game.Game) {
@@ -87,7 +88,7 @@ func (o *owner) handle(now time.Time, r request) response {
 	}
 	if r.read {
 		view, err := o.engine.View(r.viewer)
-		return response{view: view, err: err}
+		return response{view: view, revision: o.revision, err: err}
 	}
 	if !o.expires.IsZero() {
 		return response{err: game.ErrWrongPhase}
@@ -96,16 +97,16 @@ func (o *owner) handle(now time.Time, r request) response {
 		return response{err: ErrBusy}
 	}
 	events, err := o.engine.Apply(now, r.cmd)
-	o.publish(events)
-	return response{err: err}
+	return response{message: o.publish(events), err: err}
 }
 
-func (o *owner) publish(events []game.Event) {
+// publish also returns the sender's copy, if any, for an acknowledgement.
+func (o *owner) publish(events []game.Event) game.Message {
 	// Always reconcile the task. A scheduled AI lock or an early AI guess can
 	// settle work without emitting any player-facing events.
 	work := o.syncAI()
 	if len(events) == 0 {
-		return
+		return game.Message{}
 	}
 	if o.engine.Phase() == game.Completed {
 		o.expires = events[len(events)-1].At.Add(o.manager.retention)
@@ -115,18 +116,25 @@ func (o *owner) publish(events []game.Event) {
 	if o.engine.Phase() == game.Completed || o.engine.Phase() == game.Aborted {
 		o.manager.release(o.session, false)
 	}
+	o.revision++
 	update := Update{
-		Events: events, Phase: o.engine.Phase(), AI: work,
+		Revision: o.revision,
+		Events:   events, Phase: o.engine.Phase(), AI: work,
 		Deliveries: make([]Delivery, 0, len(o.session.humans)),
 	}
+	var receipt game.Message
 	for _, id := range o.session.humans {
 		if d, ok := deliveryFor(o.engine, id, events); ok {
+			if d.Message != nil && d.Message.Author == game.Self {
+				receipt = *d.Message
+			}
 			update.Deliveries = append(update.Deliveries, d)
 		}
 	}
 	// Only this goroutine writes. handle reserves deadlineSlots before any
 	// mutating command, so even an absent consumer cannot block the owner.
 	o.session.updates <- update
+	return receipt
 }
 
 func (o *owner) syncAI() *AIWork {

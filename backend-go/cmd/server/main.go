@@ -11,6 +11,7 @@ import (
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/realtime"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
 
@@ -36,7 +37,10 @@ func run() error {
 	}
 	defer sessions.Close()
 
-	server := httpserver.New(cfg)
+	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions)
+	defer sockets.Close()
+	server := httpserver.New(cfg, sockets)
+	server.RegisterOnShutdown(sockets.Close)
 	server.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelError)
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {

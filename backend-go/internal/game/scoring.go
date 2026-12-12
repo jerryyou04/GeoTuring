@@ -12,7 +12,7 @@ func (guess Guess) normalized() Guess {
 	if guess.Identity != Human && guess.Identity != AI {
 		return Guess{}
 	}
-	if guess.Identity == Human && guess.Pin != nil && guess.Pin.valid() {
+	if guess.Identity == Human && guess.Pin != nil && guess.Pin.Valid() {
 		pin := *guess.Pin
 		guess.Pin = &pin
 	} else {

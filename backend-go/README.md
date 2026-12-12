@@ -1,13 +1,14 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-The [game engine](internal/game/) handles two humans or a human and a
-simulated AI. Phase 3 adds [concurrent sessions](internal/session/) within
-one process. The HTTP server still serves health checks only.
-Keep the frontend connected to Node for live play.
+Phase 4 connects the existing Socket.IO client to the [game engine](internal/game/)
+and [session manager](internal/session/) for live two-human rounds in one
+process. AI opponents remain simulated in engine tests. Production still
+uses Node.
 
-Requires **Go 1.27 or newer**. The server and engine use only the Go standard
-library. The optional comparison test also runs Node.js.
+Requires **Go 1.27 or newer**. The WebSocket transport uses
+`github.com/coder/websocket`. The engine and session manager use the
+standard library. Integration tests also use Node.js.
 
 ## Run
 
@@ -29,10 +30,61 @@ Invoke-RestMethod http://localhost:3001/health
 | --- | --- |
 | `GET /` | `{"name":"GeoTuring API","status":"ok"}` |
 | `GET /health` | `{"ok":true}` |
+| `GET /socket.io/` | Engine.IO 4 handshake, WebSocket connection or long poll |
+| `POST /socket.io/` | Incoming frames from polling clients |
 
-These endpoints report the HTTP process's liveness, not gameplay readiness or
-external-service availability. Unknown paths return 404; unsupported methods
-return 405. CORS preflight requests support GET and HEAD.
+The health routes report process liveness. The socket endpoint also handles
+browser preflight requests and checks the configured origin on each request.
+
+## Play a local human round
+
+With Go running, start Vite in a second PowerShell terminal from the repo root.
+Install the frontend dependencies first if needed.
+
+```powershell
+cd frontend
+$env:NEXT_PUBLIC_SOCKET_URL = "http://localhost:3001"
+npm run dev -- --port 5173 --strictPort
+```
+
+Open `http://localhost:5173` in two separate browser profiles, such as a
+normal window and a private window. Tabs sharing storage have the same player
+ID and will take over the same seat. Allow location access in each profile,
+start a game in both, and exchange two messages each to unlock guessing.
+Refresh one window during chat or guessing to exercise recovery.
+
+Only the socket URL changes. History, leaderboard and other HTTP features
+still require Node. To return to the default sockets, restart Vite in a
+fresh terminal with the original environment.
+
+## Real-time protocol
+
+The [transport](internal/realtime/) supports the default namespace, JSON
+events and numeric acknowledgements used by `frontend/src/main.tsx`. The
+frontend tries WebSocket first and can fall back to HTTP polling. Each
+connection stays on its initial transport. Binary attachments, additional
+namespaces and in-place polling upgrades are outside this implementation.
+
+- `queue:join` pairs two distinct human IDs as soon as both are present.
+  The waiting seat keeps only a rounded location. Queue leave and disconnect
+  release it immediately. A second connection for the same ID replaces it.
+  There is no automatic AI fallback. `queue:test_ai` returns a queue error.
+- `clock:sync` and `chat:message` support acknowledgements. Chat retries
+  return the original message without broadcasting it twice. Only the
+  sender receives their client message ID.
+- `session:resume` uses the existing anonymous player ID to find an active
+  game. Supply the game ID as well for a retained result. A replacement
+  socket supersedes the previous one. This is the existing browser identity
+  model. Anyone possessing that player ID can reclaim the seat. There is
+  no independent account authentication.
+- A resume snapshot includes an internal revision. The transport skips
+  earlier queued updates for that seat. Private results and later opponent
+  guesses are delivered separately. Place names stay unavailable until
+  geocoding is connected.
+- Incoming payloads are limited to 16 KiB. Each connection has a 64-frame
+  output queue. A stalled client disconnects and can resume from the
+  authoritative game state. Heartbeats run every 10 seconds with a
+  15-second response timeout. Shutdown also closes upgraded connections.
 
 ## Configuration
 
@@ -49,10 +101,11 @@ go run ./cmd/server
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3001` | Listen on all interfaces at this port; accepts 1–65535. |
-| `FRONTEND_URL` | `http://localhost:5173` | One HTTP(S) origin, without a trailing slash, or `*`. Controls browser CORS responses; it is not authentication. |
+| `FRONTEND_URL` | `http://localhost:5173` | One HTTP(S) origin without a trailing slash, or `*`. Controls CORS and socket origin checks. |
 | `LOG_LEVEL` | `info` | Structured JSON log level: `debug`, `info`, `warn`, or `error`. |
 | `SHUTDOWN_TIMEOUT` | `10s` | Positive duration allowed for active HTTP requests to finish on shutdown. |
 | `MAX_SESSIONS` | `10000` | Positive integer limiting active and retained games combined, per process. |
+| `MAX_CONNECTIONS` | `25000` | Positive integer limiting open WebSocket and polling clients together. |
 | `RESULT_RETENTION` | `30s` | Positive duration for recovering completed results by game ID. |
 
 Invalid configuration prevents startup. Ctrl+C or SIGTERM stops the listener,
@@ -151,12 +204,20 @@ scoring and round transitions against the existing Node handlers using a
 virtual clock. This test needs no npm install or running services. It skips
 when Node is absent. Use `-count=1` to rerun it after edits in `../backend/`.
 
+`TestBrowserClient` starts a local HTTP listener and uses the frontend's
+installed `socket.io-client` to play a round across both transports. It
+checks retries, supersession, reconnects, private results and recovery
+after completion. It skips if Node or the frontend dependency is missing.
+Run `go test -count=1 -v -run TestBrowserClient ./internal/realtime` to
+check that it executed.
+
 Run the fuzz targets individually and measure the cost of an eight-message
 round with final snapshots using the following commands.
 
 ```powershell
 go test -run '^$' -fuzz '^FuzzCommands$' -fuzztime=10s ./internal/game
 go test -run '^$' -fuzz '^FuzzCoordinates$' -fuzztime=10s ./internal/game
+go test -run '^$' -fuzz '^FuzzDecodeEvent$' -fuzztime=10s ./internal/realtime
 go test -run '^$' -bench BenchmarkRound -benchmem ./internal/game
 go test -run '^$' -bench BenchmarkManagedRound -benchmem ./internal/session
 ```
@@ -173,11 +234,12 @@ cmd/server/           Process entry point, logging, and OS signals
 internal/config/      Validated environment configuration
 internal/game/        Round rules, events, player views, and simulations
 internal/httpserver/  HTTP routes, CORS, and server lifecycle
+internal/realtime/    Socket transport, player attachments, and event payloads
 internal/session/     Game registry, serialized commands, timers, and cleanup
 ```
 
-Phase 4 will connect the client protocol to the session manager. Matchmaking,
-live AI providers, persistence, and cross-server recovery remain future work.
+Phase 5 covers matchmaking policy, queue recovery and fallback scheduling.
+Live AI providers, persistence and cross-server recovery remain future work.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.
