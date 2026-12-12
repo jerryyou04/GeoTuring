@@ -1,0 +1,112 @@
+package httpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
+)
+
+func New(cfg config.Config) *http.Server {
+	return &http.Server{
+		Addr:              net.JoinHostPort("", cfg.Port),
+		Handler:           NewHandler(cfg.FrontendOrigin),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
+func NewHandler(frontendOrigin string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":   "GeoTuring API",
+			"status": "ok",
+		})
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	return cors(frontendOrigin, mux)
+}
+
+// Serve stops accepting connections on cancellation and lets active HTTP
+// requests finish within shutdownTimeout. Future upgraded socket connections
+// will need their own draining and shutdown lifecycle.
+func Serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration) error {
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- server.Serve(listener)
+	}()
+
+	select {
+	case err := <-serveErr:
+		return normalizeServeError(err)
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			closeErr := server.Close()
+			<-serveErr
+			return fmt.Errorf("HTTP shutdown: %w", errors.Join(err, closeErr))
+		}
+		return normalizeServeError(<-serveErr)
+	}
+}
+
+func normalizeServeError(err error) error {
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func cors(frontendOrigin string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if frontendOrigin != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
+		origin := r.Header.Get("Origin")
+		allowed := origin != "" && (frontendOrigin == "*" || origin == frontendOrigin)
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", frontendOrigin)
+		}
+
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			w.Header().Add("Vary", "Access-Control-Request-Method")
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
+			if !allowed {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "origin_not_allowed"})
+				return
+			}
+			method := r.Header.Get("Access-Control-Request-Method")
+			if method != http.MethodGet && method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	// These fixed responses are always JSON encodable. A client disconnect can
+	// still fail the write; no second response can be sent after WriteHeader.
+	_ = json.NewEncoder(w).Encode(value)
+}

@@ -10,3 +10,6 @@ npm-debug.log*
 local-dev.*.log
 temp.MD
 backend/.local/
+backend-go/.local/
+backend-go/bin/
+backend-go/coverage.out

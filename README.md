@@ -45,6 +45,13 @@ Live sessions are held in backend memory; completed rounds are saved separately.
 The current implementation is designed for one backend instance. Horizontal scaling would require
 shared session state and coordination between Socket.IO servers.
 
+## Go backend development
+
+The replacement backend is being developed in [`backend-go/`](backend-go/README.md)
+alongside the Node backend. Its initial HTTP scaffold runs on port `3001` and
+requires Go 1.27 or newer. Gameplay and production deployment still use `backend/`.
+See the [Go backend README](backend-go/README.md) for setup and verification.
+
 ## Run locally
 
 Use Node.js **22.12 or newer** and npm. The local demo needs no PostgreSQL or

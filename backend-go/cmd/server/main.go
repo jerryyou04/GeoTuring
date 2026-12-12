@@ -1,0 +1,44 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("configuration: %w", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	server := httpserver.New(cfg)
+	server.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelError)
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	logger.Info("GeoTuring Go backend listening", "address", listener.Addr().String())
+	if err := httpserver.Serve(ctx, server, listener, cfg.ShutdownTimeout); err != nil {
+		return err
+	}
+	logger.Info("GeoTuring Go backend stopped")
+	return nil
+}
