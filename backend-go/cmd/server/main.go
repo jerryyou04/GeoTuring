@@ -11,6 +11,7 @@ import (
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
 
 func main() {
@@ -28,6 +29,12 @@ func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	sessions, err := session.NewManager(cfg.MaxSessions, cfg.ResultRetention)
+	if err != nil {
+		return fmt.Errorf("sessions: %w", err)
+	}
+	defer sessions.Close()
 
 	server := httpserver.New(cfg)
 	server.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelError)

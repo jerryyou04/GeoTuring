@@ -1,0 +1,94 @@
+package session
+
+import (
+	"context"
+	"sync"
+
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+)
+
+const (
+	inboxSize   = 16
+	updateLimit = 16
+	// At most three autonomous batches can occur without another command:
+	// countdown, chat expiry/lock and final guess expiry. Each moves forward
+	// one or more phases. Reserve space so a stalled consumer cannot stop time.
+	deadlineSlots = 3
+)
+
+// Session is a concurrency-safe handle to one particular game. Pass this
+// handle to asynchronous work so an old result cannot target a reused ID.
+type Session struct {
+	id      string
+	humans  []game.PlayerID
+	inbox   chan request
+	updates chan Update
+	stop    chan struct{}
+	once    sync.Once
+	done    chan struct{}
+}
+
+type request struct {
+	ctx    context.Context
+	cmd    game.Command
+	viewer game.PlayerID
+	read   bool
+	reply  chan response
+}
+
+type response struct {
+	view game.View
+	err  error
+}
+
+func (s *Session) ID() string            { return s.id }
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Updates has one internal consumer. It includes timer transitions even when
+// there are no requests. Updates remain readable after the owner exits.
+func (s *Session) Updates() <-chan Update { return s.updates }
+
+// Apply returns after the owner has accepted or rejected a command. ErrBusy
+// means the command did not run. All resulting events go to Updates.
+func (s *Session) Apply(ctx context.Context, cmd game.Command) error {
+	return s.call(request{ctx: ctx, cmd: cmd}).err
+}
+
+// View returns a detached reconnect snapshot in the same order as commands.
+func (s *Session) View(ctx context.Context, id game.PlayerID) (game.View, error) {
+	r := s.call(request{ctx: ctx, viewer: id, read: true})
+	return r.view, r.err
+}
+
+func (s *Session) call(req request) response {
+	if err := req.ctx.Err(); err != nil {
+		return response{err: err}
+	}
+	select {
+	case <-s.done:
+		return response{err: ErrClosed}
+	default:
+	}
+	req.reply = make(chan response)
+	select {
+	case s.inbox <- req:
+	case <-s.done:
+		return response{err: ErrClosed}
+	default:
+		return response{err: ErrBusy}
+	}
+	// Once enqueued, the owner checks cancellation before execution. Wait for
+	// a definitive outcome so callers can safely reuse command inputs on return.
+	select {
+	case r := <-req.reply:
+		return r
+	case <-s.done:
+		return response{err: ErrClosed}
+	}
+}
+
+// Close discards this session, cancels outstanding work and waits for removal.
+func (s *Session) Close() {
+	s.once.Do(func() { close(s.stop) })
+	<-s.done
+}

@@ -6,6 +6,34 @@ import (
 	"time"
 )
 
+func TestPendingAIFollowsCurrentState(t *testing.T) {
+	human := newGame(t, humans())
+	if human.PendingAI() != (AITask{}) {
+		t.Fatal("human match requested AI work")
+	}
+	s := withAI()
+	s.First = "b"
+	g, at := readyGame(t, s)
+	chat := AITask{Kind: TurnStarted, Player: "b", Turn: 5, Deadline: g.NextDeadline()}
+	if g.PendingAI() != chat {
+		t.Fatal("missing chat request")
+	}
+	apply(t, g, at, AILock{Turn: 5, After: time.Second})
+	if g.PendingAI() != (AITask{}) {
+		t.Fatal("duplicate work during committed lock")
+	}
+	advance(t, g, g.NextDeadline(), ChatLocked, AIGuessRequested)
+	guess := AITask{Kind: AIGuessRequested, Player: "b", Deadline: g.NextDeadline()}
+	apply(t, g, at.Add(2*time.Second), SubmitGuess{Player: "a", Guess: Guess{Identity: AI}}, ResultAvailable)
+	if g.PendingAI() != guess {
+		t.Fatal("human submission lost the pending AI guess")
+	}
+	advance(t, g, g.NextDeadline(), OpponentGuessAvailable, GameCompleted)
+	if g.PendingAI() != (AITask{}) {
+		t.Fatal("completed game requested AI work")
+	}
+}
+
 func TestAIChatOutcomeBelongsToOneTurn(t *testing.T) {
 	s := withAI()
 	s.First = "b"

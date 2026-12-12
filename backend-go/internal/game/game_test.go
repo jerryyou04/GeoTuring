@@ -179,6 +179,9 @@ func TestTurnOwnershipAndRetryAcknowledgements(t *testing.T) {
 	if _, err := g.StateFor("spectator"); err != ErrUnknownPlayer {
 		t.Fatal("spectator could read turn state")
 	}
+	if _, err := g.ResultFor("spectator"); err != ErrUnknownPlayer {
+		t.Fatal("spectator could read a result")
+	}
 	if _, err := g.MessageFor("spectator", seq); err != ErrUnknownPlayer {
 		t.Fatal("spectator could read message")
 	}
@@ -266,6 +269,12 @@ func TestHumanRevealsArePrivateAndDetached(t *testing.T) {
 	}
 	pin.Lat = 10
 	a, b := view(t, g, "a"), view(t, g, "b")
+	if r, err := g.ResultFor("b"); err != nil || r != nil {
+		t.Fatal("early submission exposed opponent result")
+	}
+	if r, err := g.ResultFor("a"); err != nil || !reflect.DeepEqual(r, a.Result) {
+		t.Fatal("result update diverged from reconnect view")
+	}
 	if b.Result != nil || a.Result.OpponentStatus != Pending || a.Result.OpponentGuess != nil ||
 		a.Result.Score.Read != 1 || a.Result.Score.Round != 1 || a.Result.Actual.Location.Pin != (Pin{48.9, 2.4}) ||
 		a.Result.Guess.Pin.Lat != 48.91 || a.Result.OwnLocation.Pin != (Pin{43.7, -79.3}) {

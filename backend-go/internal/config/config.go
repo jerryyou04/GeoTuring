@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
-// Config contains the HTTP service's startup configuration.
+// Config contains the service's startup configuration.
 type Config struct {
 	Port            string
 	FrontendOrigin  string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
+	MaxSessions     int
+	ResultRetention time.Duration
 }
 
 func Load() (Config, error) {
@@ -56,6 +58,14 @@ func load(getenv func(string) string) (Config, error) {
 	cfg.ShutdownTimeout, err = time.ParseDuration(value("SHUTDOWN_TIMEOUT", "10s"))
 	if err != nil || cfg.ShutdownTimeout <= 0 {
 		return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT must be a positive duration, such as 10s")
+	}
+	cfg.MaxSessions, err = strconv.Atoi(value("MAX_SESSIONS", "10000"))
+	if err != nil || cfg.MaxSessions < 1 {
+		return Config{}, fmt.Errorf("MAX_SESSIONS must be a positive integer")
+	}
+	cfg.ResultRetention, err = time.ParseDuration(value("RESULT_RETENTION", "30s"))
+	if err != nil || cfg.ResultRetention <= 0 {
+		return Config{}, fmt.Errorf("RESULT_RETENTION must be a positive duration, such as 30s")
 	}
 	return cfg, nil
 }

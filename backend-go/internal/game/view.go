@@ -110,6 +110,19 @@ func (g *Game) View(id PlayerID) (View, error) {
 	return view, nil
 }
 
+// ResultFor returns only the private result, without copying the transcript.
+// A player who has not settled their guess cannot see a reveal.
+func (g *Game) ResultFor(id PlayerID) (*Result, error) {
+	i, err := g.human(id)
+	if err != nil {
+		return nil, err
+	}
+	if g.seats[i].answer.status == Pending {
+		return nil, nil
+	}
+	return g.resultFor(i), nil
+}
+
 // MessageFor returns a single delivery or retry acknowledgement in constant
 // time without rebuilding a full transcript.
 func (g *Game) MessageFor(id PlayerID, sequence int) (Message, error) {

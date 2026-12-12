@@ -59,3 +59,28 @@ type Event struct {
 	Sequence int
 	Reason   Reason
 }
+
+// AITask identifies the outstanding AI decision. A zero value means no work.
+// Chat replies must echo Turn. Final guesses use AIGuessRequested.
+type AITask struct {
+	Kind     EventKind
+	Player   PlayerID
+	Turn     int
+	Deadline time.Time
+}
+
+// PendingAI reflects the current state even when one late wakeup crossed
+// multiple deadlines or a decision settled without a visible event.
+func (g *Game) PendingAI() AITask {
+	if g.ai < 0 {
+		return AITask{}
+	}
+	p := g.seats[g.ai].player.ID
+	if g.awaitingAI(g.turnNumber) {
+		return AITask{Kind: TurnStarted, Player: p, Turn: g.turnNumber, Deadline: g.turnEnd}
+	}
+	if g.phase == Guessing && g.seats[g.ai].answer.status == Pending {
+		return AITask{Kind: AIGuessRequested, Player: p, Deadline: g.guessEnd}
+	}
+	return AITask{}
+}
