@@ -28,18 +28,27 @@ type Server struct {
 	limit    int
 	sessions *session.Manager
 	rules    game.Rules
+	ai       chan<- AIJob
 
 	mu      sync.Mutex
 	clients map[string]*client
 	rooms   map[string]*room
-	waiting *entry
+	queue   matchQueue
 	done    chan struct{}
 	wg      sync.WaitGroup
 }
 
-func New(origin string, limit int, m *session.Manager) *Server {
-	return &Server{origin: origin, limit: limit, sessions: m, rules: game.DefaultRules(),
-		clients: make(map[string]*client), rooms: make(map[string]*room), done: make(chan struct{})}
+// New accepts an optional AI work queue. A nil channel means human matches
+// only. A worker must keep the channel open until Close returns.
+func New(origin string, limit int, m *session.Manager, ai chan<- AIJob) *Server {
+	s := &Server{
+		origin: origin, limit: limit, sessions: m, rules: game.DefaultRules(), ai: ai,
+		clients: make(map[string]*client), rooms: make(map[string]*room), done: make(chan struct{}),
+		queue: newMatchQueue(limit),
+	}
+	s.wg.Add(1)
+	go s.runQueue()
+	return s
 }
 
 func randomID() string {
@@ -56,6 +65,7 @@ func (s *Server) Close() {
 	case <-s.done:
 	default:
 		close(s.done)
+		s.queue.clear()
 		for _, c := range s.clients {
 			c.cancel()
 		}
@@ -191,9 +201,7 @@ func (c *client) remove() {
 	s := c.server
 	s.mu.Lock()
 	delete(s.clients, c.sid)
-	if s.waiting != nil && s.waiting.client == c {
-		s.waiting = nil
-	}
+	s.queue.disconnect(c, time.Now())
 	s.mu.Unlock()
 	if r := c.current.Load(); r != nil {
 		r.detach(c)

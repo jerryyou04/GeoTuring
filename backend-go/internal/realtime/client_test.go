@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
@@ -15,19 +16,53 @@ import (
 const origin = "http://localhost:5173"
 
 func testServer(t *testing.T, limit int) *Server {
+	return testServerWithAI(t, limit, nil)
+}
+
+func testServerWithAI(t *testing.T, limit int, jobs chan<- AIJob) *Server {
 	t.Helper()
 	m, err := session.NewManager(100, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(origin, limit, m)
+	s := New(origin, limit, m, jobs)
 	t.Cleanup(func() { s.Close(); m.Close() })
 	return s
 }
 
+func TestBrowserClient(t *testing.T) {
+	runBrowserClient(t, testServer(t, 10), "human")
+}
+
+func TestBrowserClientFallback(t *testing.T) {
+	s, jobs := queueServer(t, 6, minWait)
+	s.rules.Countdown = 100 * time.Millisecond
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-s.done:
+				return
+			case j := <-jobs:
+				var cmd game.Command = game.AIReply{Turn: j.Turn, Text: "Hello there"}
+				if j.Kind == game.AIGuessRequested {
+					cmd = game.AIGuess{Guess: game.Guess{Identity: game.Human}, Explanation: "Local details"}
+				}
+				if err := j.Submit(cmd); err != nil && j.Context.Err() == nil {
+					t.Errorf("scripted opponent: %v", err)
+				}
+			}
+		}
+	}()
+	defer func() { s.Close(); <-stopped }()
+	runBrowserClient(t, s, "fallback")
+}
+
 // Use the application's real Socket.IO dependency and the production HTTP
 // routing. No running services or API credentials are required.
-func TestBrowserClient(t *testing.T) {
+func runBrowserClient(t *testing.T, s *Server, scenario string) {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js unavailable")
@@ -39,11 +74,10 @@ func TestBrowserClient(t *testing.T) {
 	if err := probe.Run(); err != nil {
 		t.Skip("install frontend dependencies to run Socket.IO integration test")
 	}
-	s := testServer(t, 10)
 	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s).Handler)
 	defer h.Close()
 	defer s.Close()
-	cmd := exec.CommandContext(ctx, node, "testdata/browser.cjs", h.URL, origin)
+	cmd := exec.CommandContext(ctx, node, "testdata/browser.cjs", h.URL, origin, scenario)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("client failed: %v\n%s", err, output)

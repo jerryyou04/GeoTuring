@@ -47,8 +47,9 @@ shared session state and coordination between Socket.IO servers.
 
 ## Go backend development
 
-The [Go backend](backend-go/README.md) can run live two-human rounds on
-port `3001` using the existing Socket.IO client. See the [local play
+The [Go backend](backend-go/README.md) supports live two-human rounds and
+five-second queue recovery on port `3001` using the existing Socket.IO client.
+Live AI opponents still require Node. See the [local play
 instructions](backend-go/README.md#play-a-local-human-round) to opt in.
 Production and the default frontend configuration still use the Node backend
 in `backend/`. Go development requires Go 1.27 or newer.

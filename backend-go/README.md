@@ -1,10 +1,11 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 4 connects the existing Socket.IO client to the [game engine](internal/game/)
-and [session manager](internal/session/) for live two-human rounds in one
-process. AI opponents remain simulated in engine tests. Production still
-uses Node.
+Phase 5 adds reconnectable matchmaking and AI fallback scheduling to the
+existing Socket.IO transport, [game engine](internal/game/) and
+[session manager](internal/session/). The Go server runs human rounds in
+one process. Tests use a scripted AI worker. Live AI opponents still require
+Node.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -65,10 +66,10 @@ frontend tries WebSocket first and can fall back to HTTP polling. Each
 connection stays on its initial transport. Binary attachments, additional
 namespaces and in-place polling upgrades are outside this implementation.
 
-- `queue:join` pairs two distinct human IDs as soon as both are present.
-  The waiting seat keeps only a rounded location. Queue leave and disconnect
-  release it immediately. A second connection for the same ID replaces it.
-  There is no automatic AI fallback. `queue:test_ai` returns a queue error.
+- `queue:join` pairs two distinct connected players immediately. An active game
+  takes precedence over a new search or a request for an AI opponent.
+  A second connection for a waiting player takes over the search. The old
+  socket receives `queue:superseded` and cannot cancel the replacement.
 - `clock:sync` and `chat:message` support acknowledgements. Chat retries
   return the original message without broadcasting it twice. Only the
   sender receives their client message ID.
@@ -85,6 +86,34 @@ namespaces and in-place polling upgrades are outside this implementation.
   output queue. A stalled client disconnects and can resume from the
   authoritative game state. Heartbeats run every 10 seconds with a
   15-second response timeout. Shutdown also closes upgraded connections.
+
+## Matchmaking and recovery
+
+`queue:leave` ends the search immediately. A disconnect instead reserves the
+player's queue entry for **five seconds**. Send `queue:join` with the same
+player ID to recover the original `queuedAt`, rounded location and fallback
+deadline. Disconnected players cannot be paired, and everyone else can keep
+matching. After expiry a fresh search requires a valid location.
+
+The [queue](internal/realtime/queue.go) keeps at most one connected player
+waiting. It indexes disconnected entries by player ID and expires them in
+disconnect order. One timer covers the entire queue. At most `MAX_CONNECTIONS`
+disconnected entries are kept per process, evicting the oldest first.
+
+`cmd/server` runs without an AI worker. Players wait for another human and
+`queue:test_ai` returns `ai_unavailable`. When a worker is supplied to
+`realtime.New`, the queue picks a random **2–40 second** fallback delay once
+per search. A human match cancels the fallback. A player returning after the
+deadline but within the grace period gets a waiting human if available,
+otherwise the AI match starts immediately. With a worker, `queue:test_ai`
+can request a specific model family without waiting.
+
+The [worker channel](internal/realtime/ai.go) carries the conversation text,
+speaker roles, model family and turn information. It omits player identifiers,
+location metadata and human guesses. Workers should honor the job's context
+and deadline and return decisions through `AIJob.Submit`. Keep the channel
+open until the server closes. A full channel triggers the engine's existing
+failure rules for replies and guesses.
 
 ## Configuration
 
@@ -204,12 +233,14 @@ scoring and round transitions against the existing Node handlers using a
 virtual clock. This test needs no npm install or running services. It skips
 when Node is absent. Use `-count=1` to rerun it after edits in `../backend/`.
 
-`TestBrowserClient` starts a local HTTP listener and uses the frontend's
-installed `socket.io-client` to play a round across both transports. It
-checks retries, supersession, reconnects, private results and recovery
-after completion. It skips if Node or the frontend dependency is missing.
+The browser tests start a local HTTP listener and use the frontend's installed
+`socket.io-client`. `TestBrowserClient` plays a human round across both
+transports and checks retries, supersession, private results and recovery
+after completion. `TestBrowserClientFallback` reconnects during matchmaking
+and plays through the final reveal against a scripted worker. Both tests
+skip if Node or the frontend dependency is missing.
 Run `go test -count=1 -v -run TestBrowserClient ./internal/realtime` to
-check that it executed.
+check that both executed.
 
 Run the fuzz targets individually and measure the cost of an eight-message
 round with final snapshots using the following commands.
@@ -234,12 +265,12 @@ cmd/server/           Process entry point, logging, and OS signals
 internal/config/      Validated environment configuration
 internal/game/        Round rules, events, player views, and simulations
 internal/httpserver/  HTTP routes, CORS, and server lifecycle
-internal/realtime/    Socket transport, player attachments, and event payloads
+internal/realtime/    Socket transport, matchmaking, player attachments and AI jobs
 internal/session/     Game registry, serialized commands, timers, and cleanup
 ```
 
-Phase 5 covers matchmaking policy, queue recovery and fallback scheduling.
-Live AI providers, persistence and cross-server recovery remain future work.
+Phase 6 will connect live AI providers and implement opponent behavior.
+Persistence and cross-server recovery remain future work.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.

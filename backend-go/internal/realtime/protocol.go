@@ -152,6 +152,7 @@ type payload struct {
 	PlayerID         game.PlayerID
 	SessionID        string
 	Location         *coordinates
+	ModelFamily      game.ModelFamily
 	ClientMessageID  string
 	RequestID        string
 	Text             string
@@ -185,13 +186,10 @@ func (c *client) handle(name, id string, p payload) {
 	switch name {
 	case "clock:sync":
 		c.ack(id, object{"serverNow": time.Now().UnixMilli()})
-	case "queue:join", "session:resume":
-		c.server.enter(c, p, name == "queue:join")
+	case "queue:join", "queue:test_ai", "session:resume":
+		c.server.enter(c, p, name)
 	case "queue:leave":
 		c.server.leave(c)
-	case "queue:test_ai":
-		c.server.leave(c)
-		c.emit("queue:error", object{"code": "ai_unavailable", "message": "AI matches are unavailable."})
 	case "chat:message", "round:lock", "guess:submit":
 		r := c.current.Load()
 		if r == nil || p.SessionID != r.session.ID() {

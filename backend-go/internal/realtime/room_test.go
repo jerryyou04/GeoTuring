@@ -53,7 +53,7 @@ func TestQueueTransferLeaveAndAbort(t *testing.T) {
 		old, a, b := connect(t, s), connect(t, s), connect(t, s)
 		old.receive(joinPacket("player-a"))
 		event(t, old, "queue:status")
-		if s.waiting.location.Lat != 43.7 || s.waiting.location.Lng != -79.3 {
+		if e := queued(s, "player-a"); e == nil || e.location.Lat != 43.7 || e.location.Lng != -79.3 {
 			t.Fatal("queue kept precise coordinates")
 		}
 		a.receive(joinPacket("player-a"))
@@ -62,11 +62,11 @@ func TestQueueTransferLeaveAndAbort(t *testing.T) {
 		old.receive(joinPacket("player-a"))
 		event(t, old, "queue:superseded")
 		old.receive(`42["queue:leave"]`)
-		if s.waiting.client != a {
+		if e := queued(s, "player-a"); e == nil || e.client != a {
 			t.Fatal("stale leave removed replacement")
 		}
 		a.receive(`42["queue:leave"]`)
-		if s.waiting != nil {
+		if queued(s, "player-a") != nil {
 			t.Fatal("leave failed")
 		}
 		a.receive(joinPacket("player-a"))

@@ -126,6 +126,11 @@ func (r *room) forward(u session.Update) {
 				if d.Message != nil && d.Message.Author == game.Partner {
 					c.emit("partner:message", object{"sessionId": d.State.GameID, "message": message(*d.Message)})
 				}
+				// A fast human reply to a planned AI lock pauses the turn
+				// without starting another provider request.
+				if u.Phase == game.Chatting && d.State.Turn.Owner == game.Paused {
+					c.emit("turn:update", turn(d.State))
+				}
 			case game.TurnStarted:
 				if u.Phase == game.Chatting {
 					c.emit("turn:update", turn(d.State))

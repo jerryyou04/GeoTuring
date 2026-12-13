@@ -4,7 +4,7 @@ const { createRequire } = require("node:module");
 const path = require("node:path");
 const frontend = createRequire(path.resolve(__dirname, "../../../../frontend/package.json"));
 const { io } = frontend("socket.io-client");
-const [url, origin] = process.argv.slice(2);
+const [url, origin, scenario] = process.argv.slice(2);
 const sockets = [];
 const location = { lat: 43.66, lng: -79.35, region: "Ontario", country: "Canada" };
 
@@ -165,5 +165,49 @@ async function run() {
   assert.deepEqual(await retained,complete);
   console.log("Socket.IO round passed with WebSocket, polling, retry, supersession, private reveal and completed recovery");
 }
-run().catch(error => {console.error(error);process.exitCode=1;})
+async function fallback() {
+  const old = await connect("player-Q", ["websocket"]);
+  const search = wait(old, "queue:status", s => s.status === "searching");
+  old.emit("queue:join", {playerId:old.player, location});
+  const original = await search;
+  old.disconnect();
+
+  const c = await connect(old.player, ["polling"]);
+  const resumed = wait(c, "queue:status", s => s.status === "searching");
+  const found = wait(c, "queue:status", s => s.status === "found");
+  const created = wait(c, "session:created");
+  const firstTurn = wait(c, "turn:update", t => t.currentTurn === "player");
+  c.emit("queue:join", {playerId:c.player});
+  assert.equal((await resumed).queuedAt, original.queuedAt);
+  const match = await found;
+  assert.equal(match.queuedAt, original.queuedAt);
+  assert.ok(match.serverNow >= original.queuedAt + 2000);
+  const { sessionId } = await created;
+  await firstTurn;
+  for (let i = 1; i <= 2; i++) {
+    const next = wait(c, "turn:update", t => t.currentTurn === "player" && t.counts.player === i);
+    const reply = wait(c, "partner:message");
+    assert.equal((await send(c, sessionId, "chat"+i, "Hello "+i)).ok, true);
+    assert.equal((await reply).message.text, "Hello there");
+    await next;
+  }
+  assert.ok(!c.received.some(({data}) => data.modelFamily || data.participantType));
+  const locked = wait(c, "round:locked");
+  c.emit("round:lock", {sessionId});
+  await locked;
+  const reveal = wait(c, "session:result");
+  c.emit("guess:submit", {sessionId, identityGuess:"AI", modelFamilyGuess:"Claude"});
+  const result = await reveal;
+  assert.equal(result.correctIdentity, true);
+  assert.equal(result.actual.participantType, "AI");
+  assert.ok(["ChatGPT", "Claude", "Gemini", "Grok"].includes(result.actual.modelFamily));
+  assert.equal(result.opponentActual.lat, 43.7);
+  const opponent = result.opponentPending
+    ? c.received.find(e => e.name === "opponent:guess")?.data ?? await wait(c, "opponent:guess")
+    : result;
+  assert.equal(opponent.opponentGuess.identityGuess, "Human");
+  assert.equal(opponent.opponentExplanation, "Local details");
+  console.log("Socket.IO queue recovery, timed AI fallback, scripted chat and final guesses passed");
+}
+(scenario === "fallback" ? fallback() : run()).catch(error => {console.error(error);process.exitCode=1;})
   .finally(() => sockets.forEach(socket=>socket.disconnect()));

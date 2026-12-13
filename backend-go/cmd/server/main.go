@@ -37,7 +37,7 @@ func run() error {
 	}
 	defer sessions.Close()
 
-	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions)
+	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, nil)
 	defer sockets.Close()
 	server := httpserver.New(cfg, sockets)
 	server.RegisterOnShutdown(sockets.Close)
