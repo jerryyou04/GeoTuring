@@ -15,7 +15,7 @@ import (
 )
 
 func TestRoutes(t *testing.T) {
-	handler := NewHandler("http://localhost:5173")
+	handler := NewHandler("http://localhost:5173", nil)
 	tests := []struct {
 		method string
 		path   string
@@ -76,7 +76,7 @@ func TestCORS(t *testing.T) {
 			request.Header.Set("Origin", tt.origin)
 			request.Header.Set("Access-Control-Request-Method", tt.preflight)
 			recorder := httptest.NewRecorder()
-			NewHandler(tt.allowed).ServeHTTP(recorder, request)
+			NewHandler(tt.allowed, nil).ServeHTTP(recorder, request)
 			if recorder.Code != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", recorder.Code, tt.wantStatus)
 			}

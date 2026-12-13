@@ -28,6 +28,9 @@ func (m *Manager) run(s *Session, g *game.Game) {
 		if o.cancel != nil {
 			o.cancel()
 		}
+		if m.recorder != nil && o.expires.IsZero() {
+			m.recorder.Finish(Round{})
+		}
 		m.release(s, true)
 		close(s.updates)
 		close(s.done)
@@ -109,7 +112,18 @@ func (o *owner) publish(events []game.Event) game.Message {
 		return game.Message{}
 	}
 	if o.engine.Phase() == game.Completed {
-		o.expires = events[len(events)-1].At.Add(o.manager.retention)
+		at := events[len(events)-1].At
+		o.expires = at.Add(o.manager.retention)
+		if rec := o.manager.recorder; rec != nil {
+			// Capture both settled views while the owner still owns the engine.
+			// Neither socket attachment nor result retention is required.
+			round := Round{PlayedAt: at, Players: make([]PlayerResult, len(o.session.humans))}
+			for i, id := range o.session.humans {
+				v, _ := o.engine.View(id)
+				round.Players[i] = PlayerResult{Player: id, View: v}
+			}
+			rec.Finish(round)
+		}
 	}
 	// A consumer may immediately requeue a player upon seeing a terminal
 	// event, before the owner has had a chance to run deferred cleanup.

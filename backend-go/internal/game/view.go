@@ -66,6 +66,15 @@ type Result struct {
 	OpponentExplanation string
 }
 
+// OpponentDistanceKM uses the same location and rounding as the score
+// shown to the other player. AI opponents can also submit human pins.
+func (r *Result) OpponentDistanceKM() *int {
+	if r.OpponentGuess == nil {
+		return nil
+	}
+	return score(*r.OpponentGuess, Player{Kind: Human, Location: &r.OwnLocation}).DistanceKM
+}
+
 // StateFor reports deadlines, counts and turn ownership in constant time.
 func (g *Game) StateFor(id PlayerID) (State, error) {
 	i, err := g.human(id)

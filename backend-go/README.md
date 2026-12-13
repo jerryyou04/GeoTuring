@@ -1,10 +1,10 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 6 connects [OpenRouter opponents](internal/ai/) to the existing
-Socket.IO transport, [game engine](internal/game/) and
-[session manager](internal/session/). The Go server runs human and AI rounds
-in one process. Production still uses Node.
+Phase 7 adds [PostgreSQL history and Redis rankings](#history-and-leaderboard)
+for completed human and AI rounds. The [game engine](internal/game/) and
+[session manager](internal/session/) still run in one process. Production
+still uses Node.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -12,6 +12,9 @@ standard library. Integration tests also use Node.js.
 
 ## Run
 
+Check the environment before starting. If `DATABASE_URL` is set, the server
+initializes the history schema and records completed games. Use dedicated
+development services or leave both storage URLs empty for local-only play.
 From the repository root:
 
 ```powershell
@@ -32,6 +35,9 @@ Invoke-RestMethod http://localhost:3001/health
 | `GET /health` | `{"ok":true}` |
 | `GET /socket.io/` | Engine.IO 4 handshake, WebSocket connection or long poll |
 | `POST /socket.io/` | Incoming frames from polling clients |
+| `GET /api/history?playerId=…` | Newest 100 completed games for this browser ID |
+| `GET /api/leaderboard?page=1&pageSize=25` | Players ranked by games played, with identity accuracy |
+| `POST /api/name` | Save a display name from a JSON body containing `playerId` and `name` |
 
 The health routes report process liveness. The socket endpoint also handles
 browser preflight requests and checks the configured origin on each request.
@@ -43,6 +49,7 @@ Install the frontend dependencies first if needed.
 
 ```powershell
 cd frontend
+$env:NEXT_PUBLIC_API_URL = "http://localhost:3001"
 $env:NEXT_PUBLIC_SOCKET_URL = "http://localhost:3001"
 npm run dev -- --port 5173 --strictPort
 ```
@@ -53,9 +60,43 @@ ID and will take over the same seat. Allow location access in each profile,
 start a game in both, and exchange two messages each to unlock guessing.
 Refresh one window during chat or guessing to exercise recovery.
 
-Only the socket URL changes. History, leaderboard and other HTTP features
-still require Node. To return to the default sockets, restart Vite in a
-fresh terminal with the original environment.
+The API and socket URLs now point at the same Go process. With storage
+configured, check `/history` and `/leaderboard` after the final reveal.
+Restart Vite with the original environment to return to Node.
+
+## History and leaderboard
+
+Set `DATABASE_URL` to a PostgreSQL connection string in the server environment.
+The server applies the [additive schema](internal/store/schema.sql) to the
+same `game_history` table used by Node. A configured database must be
+reachable at startup. With no URL, gameplay continues and history returns
+`{"enabled":false,"games":[]}`.
+
+Set `REDIS_URL` to enable display names and leaderboard pages. With both
+services configured, Go populates Redis from PostgreSQL at startup and
+refreshes the affected players after each committed batch. It writes absolute
+game counts and identity scores into `lb:games` and `lb:read`. Names in
+`lb:names` survive a score rebuild. Redis alone can serve an existing
+leaderboard and store names. New scores require PostgreSQL.
+
+- Each completed game saves one row per human in the same transaction.
+  Rows contain the player's view of the chat, final guesses, scores and
+  map coordinates. Only the sender's view includes their message retry IDs.
+  A missed guess still settles the round. Aborted games leave no rows.
+  Older place labels are readable. New games await geocoding in Phase 8.
+- The browser's anonymous player ID remains the credential for reading
+  history and changing a name. Anyone with the ID can perform those actions.
+  Rankings omit IDs and show a nickname or the existing short fallback name.
+- A single writer batches up to 64 rounds. Retries use the unique
+  `(player_id, session_id)` key. Redis synchronization runs separately so an
+  outage there does not delay PostgreSQL writes. Both views can briefly lag
+  the result shown in the game.
+- The server reserves one write slot per running game until abort or commit.
+  If active games and uncommitted results together reach `MAX_SESSIONS`,
+  new matches receive a capacity error. PostgreSQL failures retry with
+  backoff. Shutdown allows up to `SHUTDOWN_TIMEOUT` for storage to drain
+  after the game owners stop. A crash or expired shutdown window can lose
+  uncommitted results. A later restart rebuilds rankings from committed rows.
 
 ## Real-time protocol
 
@@ -172,6 +213,8 @@ go run ./cmd/server
 | `MAX_SESSIONS` | `10000` | Positive integer limiting active and retained games combined, per process. |
 | `MAX_CONNECTIONS` | `25000` | Positive integer limiting open WebSocket and polling clients together. |
 | `RESULT_RETENTION` | `30s` | Positive duration for recovering completed results by game ID. |
+| `DATABASE_URL` | empty | Optional PostgreSQL URL for the history table. |
+| `REDIS_URL` | empty | Optional Redis URL for rankings and display names. |
 
 Invalid configuration prevents startup. Ctrl+C or SIGTERM stops the listener,
 drains active HTTP requests up to the shutdown timeout, then closes remaining
@@ -206,7 +249,8 @@ while processing commands, building updates, or waiting for deadlines.
   read-only until its retention deadline. Aborts discard the game after the
   final update. `Session.Close()` discards a single session. `Manager.Close()`
   stops admission and waits for all owners to stop, including retained games.
-  State is held in memory and disappears on process exit.
+  Live and resumable sessions disappear on process exit. Committed history
+  remains in PostgreSQL.
 
 ## Game engine
 
@@ -287,6 +331,20 @@ go test -count=1 -v -run 'TestBrowserClient|TestNodeOpenRouterParity' ./internal
 After changing the location pools in `../backend/ai/common.js`, regenerate
 the Go copy with `go generate ./internal/ai` using Node.
 
+Storage tests use an in-process Redis test server. For the PostgreSQL
+integration test, put `initdb` and `pg_ctl` on PATH and run the following
+from `backend-go/`. The test creates a disposable cluster on loopback with a
+random password and port. It ignores the application's storage URLs.
+
+```powershell
+$env:GEOTURING_TEST_POSTGRES = "1"
+go test -count=1 -v ./internal/store
+```
+
+The test covers transaction rollback and retry, Redis outages and reseeding,
+older history rows and AI guesses. With the frontend dependency installed,
+it also plays a full Socket.IO round and checks both players' private histories.
+
 Run the fuzz targets individually and measure the cost of an eight-message
 round with final snapshots using the following commands.
 
@@ -313,9 +371,11 @@ internal/game/        Round rules, events, player views, and simulations
 internal/httpserver/  HTTP routes, CORS, and server lifecycle
 internal/realtime/    Socket transport, matchmaking, player attachments and AI jobs
 internal/session/     Game registry, serialized commands, timers, and cleanup
+internal/store/       PostgreSQL history, batched writes, and Redis leaderboard
 ```
 
-Phase 7 will add persistence. Cross-server recovery remains future work.
+Phase 8 will cover geocoding and admin features. Cross-server recovery remains
+future work.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.

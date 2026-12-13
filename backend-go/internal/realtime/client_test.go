@@ -74,7 +74,7 @@ func runBrowserClient(t *testing.T, s *Server, scenario string) {
 	if err := probe.Run(); err != nil {
 		t.Skip("install frontend dependencies to run Socket.IO integration test")
 	}
-	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s).Handler)
+	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s, nil).Handler)
 	defer h.Close()
 	defer s.Close()
 	cmd := exec.CommandContext(ctx, node, "testdata/browser.cjs", h.URL, origin, scenario)

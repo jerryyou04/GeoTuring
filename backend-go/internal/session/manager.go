@@ -19,6 +19,7 @@ var (
 )
 
 type Manager struct {
+	recorder  Recorder
 	mu        sync.RWMutex
 	games     map[string]*Session
 	active    map[game.PlayerID]*Session
@@ -28,14 +29,37 @@ type Manager struct {
 	owners    sync.WaitGroup
 }
 
+// Recorder reserves space before admission so a completed round can be
+// handed off without waiting on storage. Both calls must be nonblocking.
+// Finish receives an empty round if the game aborted or stopped early.
+type Recorder interface {
+	Reserve() bool
+	Finish(Round)
+}
+
+type Round struct {
+	PlayedAt time.Time
+	Players  []PlayerResult
+}
+
+type PlayerResult struct {
+	Player game.PlayerID
+	View   game.View
+}
+
 // NewManager bounds the total number of live and retained games. Retention
 // gives a disconnected player time to recover a result using the game ID.
 func NewManager(limit int, retention time.Duration) (*Manager, error) {
+	return NewManagerWithRecorder(limit, retention, nil)
+}
+
+func NewManagerWithRecorder(limit int, retention time.Duration, recorder Recorder) (*Manager, error) {
 	if limit < 1 || retention <= 0 {
 		return nil, errors.New("session: capacity and retention must be positive")
 	}
 	return &Manager{
-		games: make(map[string]*Session), active: make(map[game.PlayerID]*Session),
+		recorder: recorder,
+		games:    make(map[string]*Session), active: make(map[game.PlayerID]*Session),
 		limit: limit, retention: retention, shutdown: make(chan struct{}),
 	}, nil
 }
@@ -66,7 +90,7 @@ func (m *Manager) Create(setup game.Setup) (*Session, error) {
 		}
 		humans = append(humans, p.ID)
 	}
-	if len(m.games) >= m.limit {
+	if len(m.games) >= m.limit || (m.recorder != nil && !m.recorder.Reserve()) {
 		return nil, ErrCapacity
 	}
 	s := &Session{

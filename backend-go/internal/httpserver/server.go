@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/store"
 )
 
-func New(cfg config.Config, sockets http.Handler) *http.Server {
+func New(cfg config.Config, sockets http.Handler, storage *store.Store) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/socket.io/", sockets)
 	mux.Handle("/socket.io", sockets)
-	mux.Handle("/", NewHandler(cfg.FrontendOrigin))
+	mux.Handle("/", NewHandler(cfg.FrontendOrigin, storage))
 	return &http.Server{
 		Addr:              net.JoinHostPort("", cfg.Port),
 		Handler:           mux,
@@ -28,8 +29,9 @@ func New(cfg config.Config, sockets http.Handler) *http.Server {
 	}
 }
 
-func NewHandler(frontendOrigin string) http.Handler {
+func NewHandler(frontendOrigin string, storage *store.Store) http.Handler {
 	mux := http.NewServeMux()
+	registerHistory(mux, storage)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":   "GeoTuring API",
@@ -92,6 +94,12 @@ func cors(frontendOrigin string, next http.Handler) http.Handler {
 				return
 			}
 			method := r.Header.Get("Access-Control-Request-Method")
+			if r.URL.Path == "/api/name" && method == http.MethodPost {
+				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if method != http.MethodGet && method != http.MethodHead {
 				w.Header().Set("Allow", "GET, HEAD, OPTIONS")
 				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
@@ -102,6 +110,10 @@ func cors(frontendOrigin string, next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Method == http.MethodPost && origin != "" && !allowed {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin_not_allowed"})
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -110,7 +122,6 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	// These fixed responses are always JSON encodable. A client disconnect can
-	// still fail the write; no second response can be sent after WriteHeader.
+	// A disconnected client cannot receive another response after WriteHeader.
 	_ = json.NewEncoder(w).Encode(value)
 }

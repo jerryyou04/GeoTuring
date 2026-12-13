@@ -14,6 +14,7 @@ import (
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/realtime"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/store"
 )
 
 func main() {
@@ -32,7 +33,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sessions, err := session.NewManager(cfg.MaxSessions, cfg.ResultRetention)
+	storage, err := store.Open(ctx, os.Getenv, cfg.MaxSessions, logger)
+	if err != nil {
+		return fmt.Errorf("storage: %w", err)
+	}
+	defer func() {
+		if err := storage.Close(cfg.ShutdownTimeout); err != nil {
+			logger.Error("storage shutdown failed", "error", err)
+		}
+	}()
+	logger.Info("storage configured", "history", storage.HistoryEnabled(), "leaderboard", storage.LeaderboardEnabled())
+	sessions, err := session.NewManagerWithRecorder(cfg.MaxSessions, cfg.ResultRetention, storage.Recorder())
 	if err != nil {
 		return fmt.Errorf("sessions: %w", err)
 	}
@@ -47,7 +58,7 @@ func run() error {
 	logger.Info("AI opponents configured", "enabled", options.Jobs != nil, "guesses", options.GuessEnabled)
 	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, options)
 	defer sockets.Close()
-	server := httpserver.New(cfg, sockets)
+	server := httpserver.New(cfg, sockets, storage)
 	server.RegisterOnShutdown(sockets.Close)
 	server.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelError)
 	listener, err := net.Listen("tcp", server.Addr)
