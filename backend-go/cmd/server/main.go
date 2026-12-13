@@ -20,7 +20,7 @@ import (
 )
 
 func main() {
-	if err := run(""); err != nil {
+	if err := run(os.Getenv("GEOTURING_BIND_HOST")); err != nil {
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("server stopped", "error", err)
 		os.Exit(1)
 	}

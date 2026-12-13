@@ -14,6 +14,8 @@ import (
 
 type fakeMonitor struct{}
 
+func (fakeMonitor) Ready(context.Context) bool { return true }
+
 func (fakeMonitor) Rooms(context.Context) (any, error) {
 	return map[string]int{"generatedAt": 123}, nil
 }

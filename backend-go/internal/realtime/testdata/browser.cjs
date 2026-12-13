@@ -340,6 +340,20 @@ async function finishAI(c, sessionId) {
   assert.equal(opponent.opponentExplanation, "Local details");
   return result;
 }
-const play = {human:run, fallback, provider}[scenario] ?? run;
+async function afterCrash() {
+  const a = await connect("player-A", ["websocket"]);
+  const b = await connect("player-B", ["websocket"]);
+  for (const c of [a,b]) {
+    const missing = wait(c, "session:resume_failed");
+    c.emit("session:resume", {playerId:c.player});
+    assert.equal((await missing).reason, "not_found");
+  }
+  const created = Promise.all([wait(a,"session:created"), wait(b,"session:created")]);
+  for (const c of [a,b]) c.emit("queue:join", {playerId:c.player,location});
+  const [first,second] = await created;
+  assert.equal(first.sessionId,second.sessionId);
+  console.log("Both players rematched after the previous owner's lease expired");
+}
+const play = {human:run, fallback, provider, afterCrash}[scenario] ?? run;
 play().catch(error => {console.error(error);process.exitCode=1;})
   .finally(() => sockets.forEach(socket=>socket.disconnect()));

@@ -1,9 +1,10 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 9 adds optional [cluster mode](#cluster-mode). Multiple Go servers can
-match players, route reconnects and share an admin dashboard. The default
-remains a single server.
+Phase 10 adds [load testing](#load-testing), a readiness probe and failure
+drills. The [measurements and rollout plan](../docs/qa/go-phase-10.md)
+recommend staging one Go server first. Optional [cluster mode](#cluster-mode)
+lets multiple Go servers match players, route reconnects and share an admin dashboard.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -33,13 +34,18 @@ Invoke-RestMethod http://localhost:3001/health
 | --- | --- |
 | `GET /` | `{"name":"GeoTuring API","status":"ok"}` |
 | `GET /health` | `{"ok":true}` |
+| `GET /ready` | HTTP 200 with `{"ready":true}` or HTTP 503 with `{"ready":false}` |
 | `GET /socket.io/` | Engine.IO 4 handshake, WebSocket connection or long poll |
 | `POST /socket.io/` | Incoming frames from polling clients |
 | `GET /api/history?playerId=…` | Newest 100 completed games for this browser ID |
 | `GET /api/leaderboard?page=1&pageSize=25` | Players ranked by games played, with identity accuracy |
 | `POST /api/name` | Save a display name from a JSON body containing `playerId` and `name` |
 
-The health routes report process liveness. The socket endpoint also handles
+Use `/health` to check process liveness and `/ready` to decide whether to send
+new traffic. Readiness checks the socket server, the local lease and Redis
+registration in cluster mode, and PostgreSQL when configured. The checks share
+a one-second context. Leaderboard Redis, geocoding and OpenRouter outages do
+not take the entire server out of rotation. The socket endpoint also handles
 browser preflight requests and checks the configured origin on each request.
 
 ## Play a local human round
@@ -317,7 +323,8 @@ go run ./cmd/server
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORT` | `3001` | Listen on all interfaces at this port; accepts 1–65535. |
+| `PORT` | `3001` | TCP port from 1 to 65535. |
+| `GEOTURING_BIND_HOST` | empty | Listen on all interfaces by default. Set to `127.0.0.1` for local access only. |
 | `FRONTEND_URL` | `http://localhost:5173` | One HTTP(S) origin without a trailing slash, or `*`. Controls CORS and socket origin checks. |
 | `LOG_LEVEL` | `info` | Structured JSON log level: `debug`, `info`, `warn`, or `error`. |
 | `SHUTDOWN_TIMEOUT` | `10s` | Positive duration allowed for active HTTP requests to finish on shutdown. |
@@ -452,8 +459,10 @@ $env:GEOTURING_TEST_CLUSTER = "1"
 go test -count=1 -v -run 'TestCluster|TestAtomicPairing|TestOwnerLoss' ./cmd/server ./internal/cluster ./internal/realtime
 ```
 
-The browser plays a full round across replicas, replaces a socket, recovers
-the result, and rematches with the other owner. Separate tests exercise
+The test checks readiness during a coordinator outage. The browser plays a
+full round across replicas, replaces a socket, recovers the result and rematches
+with the other owner. The test kills that owner and checks that both players
+can rematch on the survivor after the lease expires. Separate tests exercise
 polling across replicas, queue recovery, AI fallback and lease loss.
 Validate with the intended Redis service and load balancer before rollout.
 
@@ -468,7 +477,8 @@ go test -count=1 -v ./internal/store
 ```
 
 The test covers transaction rollback and retry, Redis outages and reseeding,
-older history rows and AI guesses. With the frontend dependency installed,
+older history rows, AI guesses and two writers saving 512 rounds for overlapping
+sets of players. With the frontend dependency installed,
 it also plays a full Socket.IO round, reconnects during a simulated lookup,
 and checks private histories, admin snapshots and archive pagination.
 
@@ -488,10 +498,31 @@ command dispatch, private updates, a reconnect view, and explicit teardown.
 Both benchmarks exclude network traffic, player think time, provider calls
 and storage. Their results do not measure simultaneous player capacity.
 
-## Layout and next steps
+## Load testing
+
+Run from `backend-go/` on Windows or Linux. For the Node comparison, install
+the existing backend dependencies with `npm ci` in `../backend/` first.
+On Linux omit `.exe` and make sure `getconf` and `/proc` are available.
+
+```powershell
+go build -o ./bin/geoturing.exe ./cmd/server
+go build -o ./bin/loadtest.exe ./cmd/loadtest
+./bin/loadtest.exe -target node -games 128 -waves 4
+./bin/loadtest.exe -target go -games 128 -waves 4
+./bin/loadtest.exe -target cluster -games 128 -waves 4
+```
+
+Each invocation starts fresh loopback servers with isolated settings, a local
+map fixture and, for two servers, an in-process Redis emulator. The driver
+prints progress to stderr and a JSON report to stdout. A failed game, connection
+or process sample fails the run. See the [workloads and results](../docs/qa/go-phase-10.md)
+for larger bursts, pacing, resource accounting and limitations.
+
+## Layout
 
 ```text
 cmd/server/           Process entry point, logging, and OS signals
+cmd/loadtest/         Loopback Socket.IO workloads and server resource sampling
 internal/ai/          OpenRouter requests, persona, timing, and opponent decisions
 internal/cluster/     Redis leases, matchmaking and session routing
 internal/config/      Validated environment configuration
@@ -503,8 +534,5 @@ internal/session/     Game registry, serialized commands, timers, and cleanup
 internal/store/       PostgreSQL history, batched writes, and Redis leaderboard
 ```
 
-The next phase should measure sustained load, recovery under failure and
-deployment readiness on the intended infrastructure.
-
-Keep the Node backend runnable as a reference until gameplay parity, failure
-handling, and equivalent-workload performance checks justify switching deployment.
+Keep Node available for comparison and rollback while validating Go on the
+intended infrastructure.

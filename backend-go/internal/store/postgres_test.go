@@ -114,6 +114,9 @@ func TestPostgres(t *testing.T) {
 	r := miniredis.RunT(t)
 	redisURL := "redis://" + r.Addr()
 	s := open(t, url, redisURL, 16)
+	if !s.Ready(t.Context()) {
+		t.Fatal("history database unavailable on startup")
+	}
 	t.Run("AI", func(t *testing.T) {
 		testAIRound(t, s, r)
 	})
@@ -184,6 +187,54 @@ func TestPostgres(t *testing.T) {
 			t.Fatal(e)
 		}
 	})
+	t.Run("two writers", func(t *testing.T) {
+		// Replicas finish overlapping sets of players. Both take PostgreSQL
+		// snapshots to update the shared leaderboard, possibly out of order.
+		const rounds = 512
+		writers := [2]*store.Store{open(t, url, redisURL, rounds), open(t, url, redisURL, rounds)}
+		for _, writer := range writers {
+			defer closeStore(t, writer)
+		}
+		for i := range rounds {
+			round := session.Round{PlayedAt: time.Now()}
+			for seat := range 2 {
+				id := game.PlayerID(fmt.Sprintf("pressure-%d-%02d", seat, (i/2)%16))
+				v := game.View{
+					State:  game.State{GameID: fmt.Sprintf("pressure-%d", i)},
+					Result: &game.Result{Actual: game.Reveal{Kind: game.Human}, Score: game.Score{Type: game.LocationRound, Read: 1}},
+				}
+				round.Players = append(round.Players, session.PlayerResult{Player: id, View: v})
+			}
+			writer := writers[i%2]
+			if !writer.Reserve() {
+				t.Fatal("unexpected capacity error")
+			}
+			writer.Finish(round)
+		}
+		eventually(t, func() bool {
+			var complete int
+			err := conn.QueryRow(t.Context(), `SELECT count(*) FROM (
+				SELECT session_id FROM game_history WHERE session_id LIKE 'pressure-%'
+				GROUP BY session_id HAVING count(DISTINCT player_id)=2
+			) finished`).Scan(&complete)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if complete != rounds {
+				return false
+			}
+			for seat := range 2 {
+				for i := range 16 {
+					id := fmt.Sprintf("pressure-%d-%02d", seat, i)
+					count, err := r.ZScore("lb:games", id)
+					if err != nil || count != 32 || r.HGet("lb:read", id) != "32" {
+						return false
+					}
+				}
+			}
+			return true
+		})
+	})
 	// Block inserts briefly. All 16 already admitted rounds must be able
 	// to enqueue, and a seventeenth must wait for capacity to be released.
 	tx, err := conn.Begin(t.Context())
@@ -211,6 +262,9 @@ func TestPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeStore(t, s)
+	if s.Ready(t.Context()) {
+		t.Fatal("closed history pool reported ready")
+	}
 	var committed int
 	if err := conn.QueryRow(t.Context(), "SELECT count(*) FROM game_history WHERE player_id='batch-player'").Scan(&committed); err != nil || committed != 16 {
 		t.Fatalf("shutdown committed %d of 16 rounds: %v", committed, err)

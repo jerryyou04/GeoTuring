@@ -59,6 +59,10 @@ instructions](backend-go/README.md#play-a-local-human-round) to opt in.
 Production and the default frontend configuration still use the Node backend
 in `backend/`. Go development requires Go 1.27 or newer.
 
+The [Phase 10 load test and rollout plan](docs/qa/go-phase-10.md) compares
+Node with one and two Go servers. Start with one Go server in staging before
+considering a production switch.
+
 ## Run locally
 
 Use Node.js **22.12 or newer** and npm. The local demo needs no PostgreSQL or

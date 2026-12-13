@@ -13,12 +13,21 @@ import (
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/store"
 )
 
-func New(cfg config.Config, sockets http.Handler, storage *store.Store) *http.Server {
+type socketMonitor interface {
+	roomMonitor
+	Ready(context.Context) bool
+}
+
+type socketServer interface {
+	http.Handler
+	socketMonitor
+}
+
+func New(cfg config.Config, sockets socketServer, storage *store.Store) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/socket.io/", sockets)
 	mux.Handle("/socket.io", sockets)
-	monitor, _ := sockets.(roomMonitor)
-	mux.Handle("/", handler(cfg, storage, monitor))
+	mux.Handle("/", handler(cfg, storage, sockets))
 	return &http.Server{
 		Addr:              net.JoinHostPort("", cfg.Port),
 		Handler:           mux,
@@ -34,7 +43,7 @@ func NewHandler(frontendOrigin string, storage *store.Store) http.Handler {
 	return handler(config.Config{FrontendOrigin: frontendOrigin}, storage, nil)
 }
 
-func handler(cfg config.Config, storage *store.Store, monitor roomMonitor) http.Handler {
+func handler(cfg config.Config, storage *store.Store, monitor socketMonitor) http.Handler {
 	mux := http.NewServeMux()
 	registerHistory(mux, storage)
 	if cfg.AdminPath != "" {
@@ -48,6 +57,18 @@ func handler(cfg config.Config, storage *store.Store, monitor roomMonitor) http.
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	// Keep process liveness separate from traffic admission. Report only a
+	// boolean so this endpoint can be exposed to a load balancer.
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		ready := (monitor == nil || monitor.Ready(ctx)) && storage.Ready(ctx) && ctx.Err() == nil
+		status := http.StatusOK
+		if !ready {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]bool{"ready": ready})
 	})
 	return cors(cfg.FrontendOrigin, mux)
 }

@@ -16,6 +16,24 @@ func (s *Server) Join(node *cluster.Node, retention time.Duration) {
 	s.retention = retention
 }
 
+// Ready checks the actual registration, so an unreachable coordinator is
+// visible before the local lease expires. Existing rooms keep their sockets.
+func (s *Server) Ready(ctx context.Context) bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	if s.node == nil {
+		return true
+	}
+	if !s.node.Healthy() {
+		return false
+	}
+	_, err := s.node.Address(ctx, s.node.ID)
+	return err == nil
+}
+
 // A gateway checks only its live waiting connections. There is one unpaired
 // waiter across the deployment. No active game needs a Redis polling loop.
 func (c *client) watch() {

@@ -12,7 +12,24 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 )
+
+type unavailableMonitor struct{ fakeMonitor }
+
+func (unavailableMonitor) Ready(context.Context) bool { return false }
+
+func TestReadinessWithoutAdmin(t *testing.T) {
+	h := handler(config.Config{}, nil, unavailableMonitor{})
+	for path, want := range map[string]int{"/ready": 503, "/health": 200} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != want {
+			t.Errorf("%s status = %d, want %d", path, rec.Code, want)
+		}
+	}
+}
 
 func TestRoutes(t *testing.T) {
 	handler := NewHandler("http://localhost:5173", nil)
@@ -24,6 +41,8 @@ func TestRoutes(t *testing.T) {
 	}{
 		{http.MethodGet, "/", http.StatusOK, `{"name":"GeoTuring API","status":"ok"}`},
 		{http.MethodGet, "/health", http.StatusOK, `{"ok":true}`},
+		{http.MethodGet, "/ready", http.StatusOK, `{"ready":true}`},
+		{http.MethodPost, "/ready", http.StatusMethodNotAllowed, ""},
 		{http.MethodHead, "/health", http.StatusOK, ""},
 		{http.MethodGet, "/missing", http.StatusNotFound, ""},
 		{http.MethodGet, "/health/extra", http.StatusNotFound, ""},

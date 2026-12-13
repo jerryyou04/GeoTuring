@@ -106,6 +106,12 @@ func (s *Store) openPostgres(ctx context.Context, url string) error {
 func (s *Store) HistoryEnabled() bool     { return s != nil && s.db != nil }
 func (s *Store) LeaderboardEnabled() bool { return s != nil && s.cache != nil }
 
+// A configured history writer needs PostgreSQL. The Redis leaderboard can
+// catch up after an outage and does not gate game admission.
+func (s *Store) Ready(ctx context.Context) bool {
+	return !s.HistoryEnabled() || s.db.Ping(ctx) == nil
+}
+
 func (s *Store) Recorder() session.Recorder {
 	if !s.HistoryEnabled() {
 		return nil
