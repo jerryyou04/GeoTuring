@@ -100,7 +100,7 @@ func (s *Server) enter(c *client, p payload, op string) {
 // rejoin keeps the original queue timestamp, location and fallback deadline.
 func (s *Server) joinLocked(c *client, p payload, e *entry, wantAI bool, now time.Time) *room {
 	q := &s.queue
-	if wantAI && s.ai == nil {
+	if wantAI && s.ai.Jobs == nil {
 		if e != nil && e.client == c {
 			q.remove(e)
 		}
@@ -119,7 +119,7 @@ func (s *Server) joinLocked(c *client, p payload, e *entry, wantAI bool, now tim
 		loc := game.Location{Pin: *pin, Region: p.Location.Region, Country: p.Location.Country}
 		if e == nil {
 			e = &entry{player: c.player, since: now}
-			if s.ai != nil && !wantAI {
+			if s.ai.Jobs != nil && !wantAI {
 				e.fallbackAt = now.Add(q.delay())
 			}
 		}
@@ -173,6 +173,9 @@ func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room 
 		return nil
 	}
 	r := &room{session: match, players: make(map[game.PlayerID]*seat, 2), model: model}
+	if second == nil {
+		r.aiKey = randomID() // independent of the browser's session and player IDs
+	}
 	r.mu.Lock()
 	for _, e := range []*entry{first, second} {
 		if e == nil {
@@ -224,7 +227,7 @@ func (s *Server) pump(r *room) {
 			}
 			r.forward(u)
 			if u.AI != nil {
-				s.dispatchAI(r, u.AI)
+				s.dispatchAI(r, u.AI, u.Events[len(u.Events)-1].At)
 			}
 		}
 	}
@@ -240,6 +243,7 @@ type seat struct {
 
 type room struct {
 	model   game.ModelFamily
+	aiKey   string
 	mu      sync.Mutex
 	session *session.Session
 	players map[game.PlayerID]*seat

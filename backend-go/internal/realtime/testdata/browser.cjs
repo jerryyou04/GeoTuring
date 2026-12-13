@@ -13,7 +13,7 @@ function wait(socket, name, test = () => true) {
     const timer = setTimeout(() => {
       socket.off(name, handler);
       reject(Error("timeout waiting for " + name + " on " + socket.player));
-    }, 5500);
+    }, scenario === "provider" ? 10000 : 5500);
     function handler(data) {
       if (!test(data)) return;
       clearTimeout(timer);
@@ -191,6 +191,47 @@ async function fallback() {
     assert.equal((await reply).message.text, "Hello there");
     await next;
   }
+  await finishAI(c, sessionId);
+  console.log("Socket.IO queue recovery, timed AI fallback, scripted chat and final guesses passed");
+}
+
+async function provider() {
+  const c = await connect("player-provider", ["websocket"]);
+  const created = wait(c, "session:created");
+  const firstTurn = wait(c, "turn:update", t => t.currentTurn === "player");
+  c.emit("queue:test_ai", {playerId:c.player, location, modelFamily:"Claude"});
+  const { sessionId } = await created;
+  await firstTurn;
+  for (let i = 1; i <= 2; i++) {
+    const ready = wait(c, "turn:update", t => t.counts.player === i &&
+      (t.currentTurn === "player" || (t.counts.player >= 2 && t.counts.partner >= 2)));
+    const ack = await send(c, sessionId, "private-id-"+i, "Hello "+i);
+    assert.equal(ack.ok, true);
+    await ready;
+  }
+  const replies = c.received.filter(e => e.name === "partner:message");
+  assert.equal(replies.length, 2);
+  assert.ok(replies.every(e => e.data.message.text === "hi"));
+  const result = await finishAI(c, sessionId);
+  assert.equal(result.actual.modelFamily, "Claude");
+  assert.equal(result.score.round.earned, 1);
+  console.log("Socket.IO requested Claude, exchanged two messages each and received both guesses");
+
+  const broken = await connect("player-outage", ["polling"]);
+  const round = wait(broken, "session:created");
+  const turn = wait(broken, "turn:update");
+  const ended = wait(broken, "session:ended");
+  broken.emit("queue:test_ai", {playerId:broken.player, location, modelFamily:"Gemini"});
+  const game = await round;
+  if ((await turn).currentTurn === "player") {
+    assert.ok((await send(broken, game.sessionId, "outage", "Hello")).ok);
+  }
+  assert.match((await ended).message, /not scored/);
+  assert.ok(!broken.received.some(e => ["partner:message","session:result"].includes(e.name)));
+  console.log("Provider error ended the round without a substitute message or score");
+}
+
+async function finishAI(c, sessionId) {
   assert.ok(!c.received.some(({data}) => data.modelFamily || data.participantType));
   const locked = wait(c, "round:locked");
   c.emit("round:lock", {sessionId});
@@ -207,7 +248,8 @@ async function fallback() {
     : result;
   assert.equal(opponent.opponentGuess.identityGuess, "Human");
   assert.equal(opponent.opponentExplanation, "Local details");
-  console.log("Socket.IO queue recovery, timed AI fallback, scripted chat and final guesses passed");
+  return result;
 }
-(scenario === "fallback" ? fallback() : run()).catch(error => {console.error(error);process.exitCode=1;})
+const play = {human:run, fallback, provider}[scenario] ?? run;
+play().catch(error => {console.error(error);process.exitCode=1;})
   .finally(() => sockets.forEach(socket=>socket.disconnect()));

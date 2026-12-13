@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/ai"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/realtime"
@@ -37,7 +38,14 @@ func run() error {
 	}
 	defer sessions.Close()
 
-	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, nil)
+	opponents, err := ai.Open(os.Getenv, logger)
+	if err != nil {
+		return fmt.Errorf("opponents: %w", err)
+	}
+	defer opponents.Close()
+	options := opponents.Options()
+	logger.Info("AI opponents configured", "enabled", options.Jobs != nil, "guesses", options.GuessEnabled)
+	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, options)
 	defer sockets.Close()
 	server := httpserver.New(cfg, sockets)
 	server.RegisterOnShutdown(sockets.Close)

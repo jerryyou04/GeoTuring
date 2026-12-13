@@ -153,7 +153,7 @@ func TestQuickReplyAndUnavailableFinalGuess(t *testing.T) {
 			}
 			j := takeJob(t, jobs, game.TurnStarted)
 			reply := game.AIReply{Turn: j.Turn, Text: "hi"}
-			if j.CanLock {
+			if j.EligibleTurn > 0 {
 				reply.LockAfter = time.Second
 			}
 			if err := j.Submit(reply); err != nil {
@@ -161,7 +161,7 @@ func TestQuickReplyAndUnavailableFinalGuess(t *testing.T) {
 			}
 			synctest.Wait()
 			event(t, c, "partner:message")
-			if j.CanLock {
+			if j.EligibleTurn > 0 {
 				break
 			}
 		}

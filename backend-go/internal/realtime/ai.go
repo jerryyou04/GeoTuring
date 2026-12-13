@@ -18,16 +18,25 @@ func chooseModel(request game.ModelFamily) game.ModelFamily {
 	return models[rand.IntN(len(models))]
 }
 
+type AIOptions struct {
+	Jobs               chan<- AIJob
+	GuessEnabled       bool
+	MaxContextMessages int // zero keeps all messages
+}
+
 // AIJob passes the selected family and anonymous conversation to a worker.
 // No player IDs, coordinates, client message IDs or human guesses are included.
 type AIJob struct {
-	Context  context.Context
-	Model    game.ModelFamily
-	Kind     game.EventKind
-	Turn     int
-	Deadline time.Time
-	CanLock  bool
-	Messages []Line
+	Context      context.Context
+	MatchKey     string // stable only for this conversation
+	Model        game.ModelFamily
+	Kind         game.EventKind
+	Turn         int
+	StartedAt    time.Time
+	ChatEndsAt   time.Time
+	Deadline     time.Time
+	EligibleTurn int // one-based AI turn since locking became possible, or zero
+	Messages     []Line
 
 	match *session.Session
 }
@@ -65,7 +74,7 @@ func (j AIJob) Submit(cmd game.Command) error {
 
 // Never block the room pump on provider capacity. Treat a saturated worker
 // queue as an unavailable reply or guess, following the engine failure rules.
-func (s *Server) dispatchAI(r *room, work *session.AIWork) {
+func (s *Server) dispatchAI(r *room, work *session.AIWork, started time.Time) {
 	if work.Context.Err() != nil {
 		return
 	}
@@ -75,9 +84,16 @@ func (s *Server) dispatchAI(r *room, work *session.AIWork) {
 	}
 	v, err := r.session.View(work.Context, human)
 	if err == nil && work.Context.Err() == nil {
-		j := AIJob{Context: work.Context, Model: r.model, Kind: work.Kind, Turn: work.Turn,
-			Deadline: work.Deadline, CanLock: v.CanLock, match: r.session, Messages: make([]Line, len(v.Messages))}
-		for i, m := range v.Messages {
+		messages := v.Messages
+		if n := s.ai.MaxContextMessages; n > 0 && len(messages) > n {
+			messages = messages[len(messages)-n:]
+		}
+		j := AIJob{Context: work.Context, MatchKey: r.aiKey, Model: r.model, Kind: work.Kind, Turn: work.Turn,
+			StartedAt: started, ChatEndsAt: v.ChatEndsAt, Deadline: work.Deadline, match: r.session, Messages: make([]Line, len(messages))}
+		if v.CanLock {
+			j.EligibleTurn = v.PartnerMessages - v.Required + 1
+		}
+		for i, m := range messages {
 			author := game.Human
 			if m.Author == game.Partner {
 				author = game.AI
@@ -85,7 +101,7 @@ func (s *Server) dispatchAI(r *room, work *session.AIWork) {
 			j.Messages[i] = Line{Author: author, Text: m.Text}
 		}
 		select {
-		case s.ai <- j:
+		case s.ai.Jobs <- j:
 			return
 		case <-work.Context.Done():
 			return

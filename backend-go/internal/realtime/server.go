@@ -28,7 +28,7 @@ type Server struct {
 	limit    int
 	sessions *session.Manager
 	rules    game.Rules
-	ai       chan<- AIJob
+	ai       AIOptions
 
 	mu      sync.Mutex
 	clients map[string]*client
@@ -40,12 +40,13 @@ type Server struct {
 
 // New accepts an optional AI work queue. A nil channel means human matches
 // only. A worker must keep the channel open until Close returns.
-func New(origin string, limit int, m *session.Manager, ai chan<- AIJob) *Server {
+func New(origin string, limit int, m *session.Manager, ai AIOptions) *Server {
 	s := &Server{
 		origin: origin, limit: limit, sessions: m, rules: game.DefaultRules(), ai: ai,
 		clients: make(map[string]*client), rooms: make(map[string]*room), done: make(chan struct{}),
 		queue: newMatchQueue(limit),
 	}
+	s.rules.AIGuessEnabled = ai.GuessEnabled
 	s.wg.Add(1)
 	go s.runQueue()
 	return s

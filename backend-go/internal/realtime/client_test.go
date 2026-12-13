@@ -25,7 +25,7 @@ func testServerWithAI(t *testing.T, limit int, jobs chan<- AIJob) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(origin, limit, m, jobs)
+	s := New(origin, limit, m, AIOptions{Jobs: jobs, GuessEnabled: true})
 	t.Cleanup(func() { s.Close(); m.Close() })
 	return s
 }

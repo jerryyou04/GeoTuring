@@ -1,11 +1,10 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 5 adds reconnectable matchmaking and AI fallback scheduling to the
-existing Socket.IO transport, [game engine](internal/game/) and
-[session manager](internal/session/). The Go server runs human rounds in
-one process. Tests use a scripted AI worker. Live AI opponents still require
-Node.
+Phase 6 connects [OpenRouter opponents](internal/ai/) to the existing
+Socket.IO transport, [game engine](internal/game/) and
+[session manager](internal/session/). The Go server runs human and AI rounds
+in one process. Production still uses Node.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -100,20 +99,57 @@ waiting. It indexes disconnected entries by player ID and expires them in
 disconnect order. One timer covers the entire queue. At most `MAX_CONNECTIONS`
 disconnected entries are kept per process, evicting the oldest first.
 
-`cmd/server` runs without an AI worker. Players wait for another human and
-`queue:test_ai` returns `ai_unavailable`. When a worker is supplied to
-`realtime.New`, the queue picks a random **2–40 second** fallback delay once
+Without AI configuration, players wait for another human and
+`queue:test_ai` returns `ai_unavailable`. When AI is enabled,
+the queue picks a random **2–40 second** fallback delay once
 per search. A human match cancels the fallback. A player returning after the
 deadline but within the grace period gets a waiting human if available,
 otherwise the AI match starts immediately. With a worker, `queue:test_ai`
 can request a specific model family without waiting.
 
-The [worker channel](internal/realtime/ai.go) carries the conversation text,
-speaker roles, model family and turn information. It omits player identifiers,
-location metadata and human guesses. Workers should honor the job's context
-and deadline and return decisions through `AIJob.Submit`. Keep the channel
-open until the server closes. A full channel triggers the engine's existing
-failure rules for replies and guesses.
+## AI opponents
+
+Set `OPENROUTER_API_KEY` and `OPENROUTER_CHAT_PROMPT` in the Go process
+environment before starting the server. Use the same private prompt values
+as the Node service. Add `OPENROUTER_GUESS_PROMPT` to let the AI make a
+final guess. A missing guess prompt or `AI_OPPONENT_GUESS_ENABLED=false`
+disables only that guess. The startup log reports which features are enabled.
+Keep these values out of frontend variables and version control.
+
+To try a round, use the [local play instructions](#play-a-local-human-round)
+with one browser profile. Start a search and wait for the AI fallback. Live
+requests use the configured OpenRouter account and can incur charges.
+
+- The chat prompt supports `{{CLOCK_CONTEXT}}`, `{{PERSONA_INSTRUCTIONS}}`,
+  `{{#OPENING}}...{{/OPENING}}` and `{{#REPLY}}...{{/REPLY}}`. The opening
+  block applies when the AI speaks first. The same persona and assigned city
+  persist throughout the match. The clock includes UTC and local time.
+- The guess prompt receives the transcript labeled `YOU` and `THEM`.
+  Request JSON with a `verdict` of `human` or `ai`, optional `latitude` and
+  `longitude` for a human, `model` for an AI, and a short `reason`.
+- OpenRouter receives the configured prompts and recent chat text. Chat
+  requests also carry a random per-match key, separate from the browser
+  session ID. Player IDs, location metadata, client message IDs and submitted
+  guesses stay on the server. Anything a player types can be part of the text.
+- A failed chat request ends the game without a score. A failed final guess
+  gets one retry within the original guessing window. If both fail, the
+  player's score stands. Locking, expiry and shutdown cancel obsolete work.
+
+The [example configuration](.env.example) lists model overrides for ChatGPT,
+Gemini, Claude and Grok, plus request timeouts, token limits, reasoning
+settings and optional attribution headers. The defaults mirror Node's adapter.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AI_MAX_CONCURRENT_REQUESTS` | `64` | Maximum simultaneous provider calls per Go process. The waiting queue holds twice this many jobs. |
+| `OPENROUTER_MAX_CONTEXT_MESSAGES` | `10` | Number of recent messages included in each request. |
+| `AI_TYPING_WPM` / `AI_TYPING_WPM_STDDEV` | `60` / `14` | Mean and standard deviation for simulated typing speed. |
+| `AI_HOSTILE_TRIGGERS` | `[]` | JSON array of case-insensitive substrings that increase the chance of an early lock once eligible. |
+
+Typing delays use the time already spent waiting for a reply and release the
+provider slot. When the waiting queue fills, new jobs follow the failure
+rules above. Size the pool for the account's capacity. The concurrency limit
+does not enforce a requests-per-minute or spending limit.
 
 ## Configuration
 
@@ -237,10 +273,19 @@ The browser tests start a local HTTP listener and use the frontend's installed
 `socket.io-client`. `TestBrowserClient` plays a human round across both
 transports and checks retries, supersession, private results and recovery
 after completion. `TestBrowserClientFallback` reconnects during matchmaking
-and plays through the final reveal against a scripted worker. Both tests
-skip if Node or the frontend dependency is missing.
-Run `go test -count=1 -v -run TestBrowserClient ./internal/realtime` to
-check that both executed.
+and plays through the final reveal against a scripted worker.
+`TestBrowserClientOpenRouter` exercises the Go worker with simulated HTTP
+responses, including a provider outage. These tests skip when Node or the
+frontend dependency is missing. `TestNodeOpenRouterParity` compares request
+bodies with the existing Node adapter for all four families. No provider
+credentials or external calls are needed.
+
+```powershell
+go test -count=1 -v -run 'TestBrowserClient|TestNodeOpenRouterParity' ./internal/realtime ./internal/ai
+```
+
+After changing the location pools in `../backend/ai/common.js`, regenerate
+the Go copy with `go generate ./internal/ai` using Node.
 
 Run the fuzz targets individually and measure the cost of an eight-message
 round with final snapshots using the following commands.
@@ -262,6 +307,7 @@ and storage. Their results do not measure simultaneous player capacity.
 
 ```text
 cmd/server/           Process entry point, logging, and OS signals
+internal/ai/          OpenRouter requests, persona, timing, and opponent decisions
 internal/config/      Validated environment configuration
 internal/game/        Round rules, events, player views, and simulations
 internal/httpserver/  HTTP routes, CORS, and server lifecycle
@@ -269,8 +315,7 @@ internal/realtime/    Socket transport, matchmaking, player attachments and AI j
 internal/session/     Game registry, serialized commands, timers, and cleanup
 ```
 
-Phase 6 will connect live AI providers and implement opponent behavior.
-Persistence and cross-server recovery remain future work.
+Phase 7 will add persistence. Cross-server recovery remains future work.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.
