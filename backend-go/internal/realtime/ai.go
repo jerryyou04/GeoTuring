@@ -38,7 +38,8 @@ type AIJob struct {
 	EligibleTurn int // one-based AI turn since locking became possible, or zero
 	Messages     []Line
 
-	match *session.Session
+	match    *session.Session
+	progress func(AIProgress)
 }
 
 type Line struct {
@@ -92,6 +93,16 @@ func (s *Server) dispatchAI(r *room, work *session.AIWork, started time.Time) {
 			StartedAt: started, ChatEndsAt: v.ChatEndsAt, Deadline: work.Deadline, match: r.session, Messages: make([]Line, len(messages))}
 		if v.CanLock {
 			j.EligibleTurn = v.PartnerMessages - v.Required + 1
+		}
+		if r.admin != nil && j.Kind == game.TurnStarted {
+			j.progress = func(p AIProgress) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				if work.Context.Err() == nil {
+					r.admin.ai = p
+					r.admin.updated = time.Now()
+				}
+			}
 		}
 		for i, m := range messages {
 			author := game.Human

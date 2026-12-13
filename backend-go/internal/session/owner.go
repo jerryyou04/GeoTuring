@@ -100,7 +100,34 @@ func (o *owner) handle(now time.Time, r request) response {
 		return response{err: ErrBusy}
 	}
 	events, err := o.engine.Apply(now, r.cmd)
+	if err == nil && o.manager.geo != nil {
+		o.resolveGuess(r.cmd)
+	}
 	return response{message: o.publish(events), err: err}
+}
+
+// Start only after the engine accepts a guess, including an early AI guess
+// that does not emit an event until the human submits.
+func (o *owner) resolveGuess(cmd game.Command) {
+	var g game.Guess
+	i := 1
+	switch v := cmd.(type) {
+	case game.SubmitGuess:
+		g = v.Guess
+		if v.Player == o.session.humans[0] {
+			i = 0
+		}
+	case game.AIGuess:
+		if v.Failed {
+			return
+		}
+		g = v.Guess
+	default:
+		return
+	}
+	if g.Identity == game.Human && g.Pin != nil {
+		o.session.places[i].Store(o.manager.geo.Start(*g.Pin))
+	}
 }
 
 // publish also returns the sender's copy, if any, for an acknowledgement.
@@ -120,7 +147,7 @@ func (o *owner) publish(events []game.Event) game.Message {
 			round := Round{PlayedAt: at, Players: make([]PlayerResult, len(o.session.humans))}
 			for i, id := range o.session.humans {
 				v, _ := o.engine.View(id)
-				round.Players[i] = PlayerResult{Player: id, View: v}
+				round.Players[i] = PlayerResult{Player: id, View: v, Places: o.session.Places(id)}
 			}
 			rec.Finish(round)
 		}

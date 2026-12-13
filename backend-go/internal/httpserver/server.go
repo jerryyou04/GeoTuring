@@ -17,7 +17,8 @@ func New(cfg config.Config, sockets http.Handler, storage *store.Store) *http.Se
 	mux := http.NewServeMux()
 	mux.Handle("/socket.io/", sockets)
 	mux.Handle("/socket.io", sockets)
-	mux.Handle("/", NewHandler(cfg.FrontendOrigin, storage))
+	monitor, _ := sockets.(roomMonitor)
+	mux.Handle("/", handler(cfg, storage, monitor))
 	return &http.Server{
 		Addr:              net.JoinHostPort("", cfg.Port),
 		Handler:           mux,
@@ -30,8 +31,15 @@ func New(cfg config.Config, sockets http.Handler, storage *store.Store) *http.Se
 }
 
 func NewHandler(frontendOrigin string, storage *store.Store) http.Handler {
+	return handler(config.Config{FrontendOrigin: frontendOrigin}, storage, nil)
+}
+
+func handler(cfg config.Config, storage *store.Store, monitor roomMonitor) http.Handler {
 	mux := http.NewServeMux()
 	registerHistory(mux, storage)
+	if cfg.AdminPath != "" {
+		registerAdmin(mux, cfg, storage, monitor)
+	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":   "GeoTuring API",
@@ -41,7 +49,7 @@ func NewHandler(frontendOrigin string, storage *store.Store) http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-	return cors(frontendOrigin, mux)
+	return cors(cfg.FrontendOrigin, mux)
 }
 
 // Serve stops accepting connections on cancellation and lets active HTTP
@@ -94,7 +102,7 @@ func cors(frontendOrigin string, next http.Handler) http.Handler {
 				return
 			}
 			method := r.Header.Get("Access-Control-Request-Method")
-			if r.URL.Path == "/api/name" && method == http.MethodPost {
+			if (r.URL.Path == "/api/name" || adminLogin.MatchString(r.URL.Path)) && method == http.MethodPost {
 				w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 				w.WriteHeader(http.StatusNoContent)
@@ -106,7 +114,11 @@ func cors(frontendOrigin string, next http.Handler) http.Handler {
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if adminRead.MatchString(r.URL.Path) {
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			} else {
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -3,8 +3,10 @@ package session
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 )
 
 const (
@@ -21,11 +23,27 @@ const (
 type Session struct {
 	id      string
 	humans  []game.PlayerID
+	places  [2]atomic.Pointer[geo.Lookup]
 	inbox   chan request
 	updates chan Update
 	stop    chan struct{}
 	once    sync.Once
 	done    chan struct{}
+}
+
+// Places follows a stable seat across reconnects. The second slot belongs
+// to the AI when there is only one human. Only expose a label alongside a
+// guess that the game has already revealed to this player.
+type Places struct{ Self, Opponent *geo.Lookup }
+
+func (s *Session) Places(id game.PlayerID) Places {
+	if id == s.humans[0] {
+		return Places{s.places[0].Load(), s.places[1].Load()}
+	}
+	if len(s.humans) == 2 && id == s.humans[1] {
+		return Places{s.places[1].Load(), s.places[0].Load()}
+	}
+	return Places{}
 }
 
 type request struct {

@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 	"github.com/redis/go-redis/v9"
 )
@@ -27,6 +29,8 @@ type Store struct {
 	logger  *slog.Logger
 	slots   chan struct{}
 	rounds  chan session.Round
+	labels  sync.WaitGroup
+	closing chan struct{}
 	updates chan []string
 	synced  chan struct{}
 	reseed  atomic.Bool
@@ -60,6 +64,7 @@ func Open(ctx context.Context, getenv func(string) string, limit int, logger *sl
 	}
 	s.slots = make(chan struct{}, limit)
 	s.rounds = make(chan session.Round, limit)
+	s.closing = make(chan struct{})
 	s.done = make(chan struct{})
 	// Independent lifetime lets shutdown record the last completed games
 	// after the listener stops accepting connections.
@@ -124,7 +129,26 @@ func (s *Store) Finish(r session.Round) {
 		<-s.slots
 		return
 	}
-	s.rounds <- r
+	// Both views share the two lookups. Keep the reserved slot, but never
+	// hold the game owner or a database connection while waiting for labels.
+	places := r.Players[0].Places
+	a, _ := places.Self.Result()
+	b, _ := places.Opponent.Result()
+	if a != "pending" && b != "pending" {
+		s.rounds <- r
+		return
+	}
+	s.labels.Go(func() {
+		for _, l := range []*geo.Lookup{places.Self, places.Opponent} {
+			if l != nil {
+				select {
+				case <-l.Done():
+				case <-s.closing:
+				}
+			}
+		}
+		s.rounds <- r
+	})
 }
 
 func (s *Store) write(ctx context.Context) {
@@ -197,6 +221,8 @@ func (s *Store) save(ctx context.Context, rounds []session.Round) error {
 func (s *Store) Close(timeout time.Duration) error {
 	var err error
 	if s.db != nil {
+		close(s.closing)
+		s.labels.Wait()
 		close(s.rounds)
 		select {
 		case <-s.done:

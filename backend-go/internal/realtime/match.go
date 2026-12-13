@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
 
@@ -131,6 +132,9 @@ func (s *Server) joinLocked(c *client, p payload, e *entry, wantAI bool, now tim
 	}
 	q.remove(e)
 	e.client = c
+	if s.monitor {
+		e.socketID = c.id
+	}
 	e.expires = time.Time{}
 	if wantAI {
 		return s.openLocked(e, nil, chooseModel(p.ModelFamily))
@@ -173,6 +177,9 @@ func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room 
 		return nil
 	}
 	r := &room{session: match, players: make(map[game.PlayerID]*seat, 2), model: model}
+	if s.monitor {
+		r.admin = newLiveRoom(first, second, s.rules)
+	}
 	if second == nil {
 		r.aiKey = randomID() // independent of the browser's session and player IDs
 	}
@@ -195,6 +202,9 @@ func (s *Server) start(r *room) {
 		c.status("found", 2, seat.since)
 		v, err := r.session.View(c.ctx, id)
 		if err == nil {
+			if r.admin != nil {
+				r.admin.ends = v.ChatEndsAt
+			}
 			c.emit("session:created", created(v.State))
 		}
 	}
@@ -236,12 +246,14 @@ func (s *Server) pump(r *room) {
 // A seat outlives its current network connection. The revision is the most
 // recent batch already represented by a reconnect snapshot.
 type seat struct {
+	pending  [2]*geo.Lookup
 	since    time.Time
 	client   *client
 	revision uint64
 }
 
 type room struct {
+	admin   *liveRoom
 	model   game.ModelFamily
 	aiKey   string
 	mu      sync.Mutex

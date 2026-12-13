@@ -34,6 +34,7 @@ type matchQueue struct {
 
 type entry struct {
 	client     *client
+	socketID   string
 	player     game.PlayerID
 	location   game.Location
 	since      time.Time

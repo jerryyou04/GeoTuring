@@ -67,14 +67,15 @@ func TestTypingBudget(t *testing.T) {
 		{"1234567890", 3 * time.Second, false, 0},
 		{strings.Repeat("x", 320), 0, false, 20500 * time.Millisecond},
 	} {
-		if got := c.sendDelay(j, tt.text, tt.quick, now.Add(tt.elapsed), &rolls{.9}); got != tt.want {
+		if got, _ := c.typing(j, tt.text, tt.quick, now.Add(tt.elapsed), &rolls{.9}); got != tt.want {
 			t.Errorf("got %v want %v", got, tt.want)
 		}
 	}
 	j.Deadline = now.Add(2 * time.Second)
 	j.ChatEndsAt = j.Deadline
-	if c.sendDelay(j, "typing", false, now, &rolls{.1}) != 1250*time.Millisecond ||
-		c.sendDelay(j, "typing", true, now, &rolls{.1}) != 500*time.Millisecond {
+	normal, _ := c.typing(j, "typing", false, now, &rolls{.1})
+	quick, _ := c.typing(j, "typing", true, now, &rolls{.1})
+	if normal != 1250*time.Millisecond || quick != 500*time.Millisecond {
 		t.Fatal("missed send buffer")
 	}
 }

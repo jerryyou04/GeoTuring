@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 )
 
 var (
@@ -20,6 +21,7 @@ var (
 
 type Manager struct {
 	recorder  Recorder
+	geo       *geo.Resolver
 	mu        sync.RWMutex
 	games     map[string]*Session
 	active    map[game.PlayerID]*Session
@@ -45,6 +47,7 @@ type Round struct {
 type PlayerResult struct {
 	Player game.PlayerID
 	View   game.View
+	Places Places
 }
 
 // NewManager bounds the total number of live and retained games. Retention
@@ -54,11 +57,16 @@ func NewManager(limit int, retention time.Duration) (*Manager, error) {
 }
 
 func NewManagerWithRecorder(limit int, retention time.Duration, recorder Recorder) (*Manager, error) {
+	return NewManagerWithServices(limit, retention, recorder, nil)
+}
+
+func NewManagerWithServices(limit int, retention time.Duration, recorder Recorder, resolver *geo.Resolver) (*Manager, error) {
 	if limit < 1 || retention <= 0 {
 		return nil, errors.New("session: capacity and retention must be positive")
 	}
 	return &Manager{
 		recorder: recorder,
+		geo:      resolver,
 		games:    make(map[string]*Session), active: make(map[game.PlayerID]*Session),
 		limit: limit, retention: retention, shutdown: make(chan struct{}),
 	}, nil

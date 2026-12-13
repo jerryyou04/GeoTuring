@@ -81,6 +81,10 @@ func TestQueueGraceAndExpiry(t *testing.T) {
 		if held == nil || held.client != nil || held.location.Lat != 43.7 {
 			t.Fatal("closed client retained")
 		}
+		waiting := s.AdminSnapshot().(object)["waiting"].([]object)
+		if len(waiting) != 1 || waiting[0]["socketId"] != a.id || waiting[0]["connected"] != false {
+			t.Fatal("missing disconnected player in queue snapshot")
+		}
 		waitFor(reconnectGrace - time.Millisecond)
 		replacement := connect(t, s)
 		// Rejoining does not require a fresh location or overwrite the one

@@ -95,7 +95,7 @@ func decide(j realtime.AIJob, triggers []string, r random) plan {
 
 // Typing starts with the turn. Provider latency and time in the queue count
 // toward the target delay, so a slow response does not add another full wait.
-func (c settings) sendDelay(j realtime.AIJob, text string, quick bool, now time.Time, r random) time.Duration {
+func (c settings) typing(j realtime.AIJob, text string, quick bool, now time.Time, r random) (time.Duration, time.Duration) {
 	chars := 0
 	for _, ch := range text {
 		chars += utf16.RuneLen(ch)
@@ -112,5 +112,5 @@ func (c settings) sendDelay(j realtime.AIJob, text string, quick bool, now time.
 	if quick {
 		delay = min(delay, j.ChatEndsAt.Sub(now)-1500*time.Millisecond)
 	}
-	return max(0, delay)
+	return max(0, delay), target
 }

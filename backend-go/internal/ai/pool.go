@@ -87,23 +87,30 @@ func (p *Pool) handle(j realtime.AIJob) {
 		return
 	}
 	if action.instead {
-		var delay time.Duration
+		var delay, target time.Duration
 		if action.signoff != "" {
-			delay = cfg.sendDelay(j, action.signoff, false, time.Now(), r)
+			delay, target = cfg.typing(j, action.signoff, false, time.Now(), r)
+			j.Report(realtime.AIProgress{State: "typing", Source: "local", Model: "lock-signoff", Text: action.signoff, Delay: delay, Target: target})
 		}
 		p.deliver(j, game.AILock{Turn: j.Turn, Signoff: action.signoff, After: action.lockAfter}, delay)
 		return
 	}
+	progress := realtime.AIProgress{State: "generating", Source: "openrouter", Model: cfg.models[j.Model]}
+	j.Report(progress)
 	text, err := p.router.reply(ctx, j)
 	if err != nil {
 		if ctx.Err() == nil {
+			progress.State = "failed"
+			j.Report(progress)
 			p.logger.Warn("AI reply unavailable", "family", j.Model, "error", err)
 			p.deliver(j, game.AIReplyFailed{Turn: j.Turn}, 0)
 		}
 		return
 	}
-	delay := cfg.sendDelay(j, text, action.quick, time.Now(), r)
-	p.deliver(j, game.AIReply{Turn: j.Turn, Text: text, LockAfter: action.lockAfter}, delay)
+	progress.Delay, progress.Target = cfg.typing(j, text, action.quick, time.Now(), r)
+	progress.State, progress.Text = "typing", text
+	j.Report(progress)
+	p.deliver(j, game.AIReply{Turn: j.Turn, Text: text, LockAfter: action.lockAfter}, progress.Delay)
 }
 
 // A typing delay belongs to the active turn, not to a provider slot. Only one

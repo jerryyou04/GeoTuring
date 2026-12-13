@@ -38,6 +38,9 @@ func roundJS(n float64) float64 {
 	return lo
 }
 
+// DistanceKM returns the same unrounded great-circle distance used in scoring.
+func (p Pin) DistanceKM(other Pin) float64 { return distanceKM(p, other) }
+
 func distanceKM(a, b Pin) float64 {
 	const radius = 6371
 	const rad = math.Pi / 180

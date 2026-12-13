@@ -7,6 +7,22 @@ const { io } = frontend("socket.io-client");
 const [url, origin, scenario] = process.argv.slice(2);
 const sockets = [];
 const location = { lat: 43.66, lng: -79.35, region: "Ontario", country: "Canada" };
+const archive = scenario === "archive";
+
+async function adminClient() {
+  const base = url + "/admin/test-console/";
+  const login = await fetch(base + "login", {
+    method:"POST", headers:{ Origin:origin, "Content-Type":"application/json" },
+    body:JSON.stringify({password:"fixture"}),
+  });
+  assert.equal(login.status, 200);
+  const { token } = await login.json();
+  return async path => {
+    const response = await fetch(base + path, {headers:{Origin:origin, Authorization:"Bearer "+token}});
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+}
 
 function wait(socket, name, test = () => true) {
   return new Promise((resolve, reject) => {
@@ -45,6 +61,7 @@ async function send(socket, sessionId, id, text, requestId = id) {
   });
 }
 async function run() {
+  const admin = archive && await adminClient();
   const a = await connect("player-A", ["websocket", "polling"]);
   const b = await connect("player-B", ["polling"]);
   const missing = wait(a, "session:resume_failed");
@@ -59,6 +76,14 @@ async function run() {
   const searching = wait(a,"queue:status", state => state.status === "searching");
   a.emit("queue:join", {playerId:a.player, location});
   await searching;
+  if (admin) {
+    const { waiting, rooms } = await admin("rooms");
+    assert.equal(rooms.length, 0);
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0].socketId, a.id);
+    assert.equal(waiting[0].location.lat, 43.7);
+    assert.equal(waiting[0].connected, true);
+  }
   b.emit("queue:join", {playerId:b.player, location});
   const [x, y] = await created;
   const sessionId = x.sessionId;
@@ -138,7 +163,7 @@ async function run() {
   assert.equal(early.actual.lat,43.7);
   assert.equal(early.actual.lng,-79.3);
   assert.equal(early.actual.participantType,"Human");
-  assert.equal(early.guess.locationPlaceStatus,"unavailable");
+  assert.equal(early.guess.locationPlaceStatus,archive ? "pending" : "unavailable");
   assert.ok(!second.received.some(e=>e.name==="session:result"));
 
   replacement.disconnect();
@@ -151,6 +176,24 @@ async function run() {
   assert.equal(restored.chatLocked,true);
   assert.equal(restored.finalGuessEndsAt,lock1.guessEndsAt);
   assert.deepEqual(await replay,early);
+  if (admin) {
+    const { waiting, rooms } = await admin("rooms");
+    assert.equal(waiting.length, 0);
+    assert.equal(rooms.length, 1);
+    const room = rooms[0];
+    assert.equal(room.id, sessionId);
+    assert.equal(room.mode, "human");
+    assert.equal(room.aiResponseStatus, null);
+    assert.deepEqual(room.messages.map(m => m.text), ["hi 0","hi 1","hi 2","hi 3"]);
+    assert.ok(room.participants.find(p => p.socketId === final.id && p.submitted && !p.disconnected));
+    assert.ok(room.participants.find(p => p.socketId === second.id && !p.submitted));
+    assert.doesNotMatch(JSON.stringify(room), /player-[AB]|clientMessageId|locationGuess/);
+    const update = wait(final, "guess:place");
+    await fetch(url+"/release", {method:"POST"});
+    assert.deepEqual(await update, { sessionId, target:"self", status:"resolved",
+      place:{label:"Toronto, Ontario, Canada",city:"Toronto",region:"Ontario",country:"Canada",countryCode:"CA"} });
+    assert.ok(!second.received.some(e => e.name === "guess:place"));
+  }
   const fill = wait(final,"opponent:guess");
   const last = wait(second,"session:result");
   second.emit("guess:submit",{sessionId,identityGuess:"AI",modelFamilyGuess:"Claude"});
@@ -158,11 +201,29 @@ async function run() {
   assert.equal(complete.correctIdentity,false);
   assert.equal(complete.opponentPending,false);
   assert.equal(complete.opponentGuess.identityGuess,"Human");
+  if (admin) assert.equal(complete.opponentGuess.locationPlace.label, "Toronto, Ontario, Canada");
   assert.equal((await fill).opponentGuess.modelFamilyGuess,"Claude");
   const recovery = await connect(second.player,["websocket"]);
   const retained = wait(recovery,"session:result");
   recovery.emit("session:resume",{sessionId,playerId:second.player});
   assert.deepEqual(await retained,complete);
+  if (admin) {
+    let result;
+    for (let i=0; i<100; ++i) {
+      result = await admin("history?playerId=PLAYER-b&pageSize=200");
+      if (result.total) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(result.total, 1);
+    assert.equal(result.pageSize, 100);
+    assert.equal(result.games[0].playerId, "player-B");
+    assert.equal(result.games[0].transcript.length, 4);
+    const page = await admin("history?page=2&pageSize=1");
+    assert.ok(page.total >= 2);
+    assert.equal(page.games.length, 1);
+    assert.equal(page.games[0].sessionId, sessionId);
+    assert.equal((await admin("history?playerId=player_")).total, 0);
+  }
   console.log("Socket.IO round passed with WebSocket, polling, retry, supersession, private reveal and completed recovery");
 }
 async function fallback() {
@@ -212,6 +273,15 @@ async function provider() {
   const replies = c.received.filter(e => e.name === "partner:message");
   assert.equal(replies.length, 2);
   assert.ok(replies.every(e => e.data.message.text === "hi"));
+  const admin = await adminClient();
+  const room = (await admin("rooms")).rooms.find(r => r.id === sessionId);
+  assert.equal(room.mode, "ai");
+  assert.equal(room.participants[1].modelFamily, "Claude");
+  assert.ok(["generating","typing","sent"].includes(room.aiResponseStatus.state));
+  const sent = room.messages.filter(m => m.authorLabel === "AI");
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every(m => m.ai.source === "openrouter" && m.ai.targetTypingMs > 0 && m.ai.model));
+  assert.doesNotMatch(JSON.stringify(room), /private-id-|player-provider/);
   const result = await finishAI(c, sessionId);
   assert.equal(result.actual.modelFamily, "Claude");
   assert.equal(result.score.round.earned, 1);

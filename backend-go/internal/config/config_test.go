@@ -51,6 +51,11 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 	}{
 		{"PORT", "0"},
 		{"PORT", "65536"},
+		{"ADMIN_URL", "foo/bar"},
+		{"ADMIN_URL", "/admin"},
+		{"ADMIN_URL", "HISTORY"},
+		{"ADMIN_URL", "Leaderboard"},
+		{"ADMIN_URL", "a b"},
 		{"PORT", "3001.5"},
 		{"PORT", "localhost:3001"},
 		{"FRONTEND_URL", "localhost:5173"},

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
 
@@ -25,15 +26,10 @@ type Pin struct {
 	Lng float64 `json:"lng"`
 }
 
-type Place struct {
-	Label       string `json:"label"`
-	City        string `json:"city,omitempty"`
-	Region      string `json:"region,omitempty"`
-	Country     string `json:"country,omitempty"`
-	CountryCode string `json:"countryCode,omitempty"`
-}
+type Place = geo.Place
 
 type Entry struct {
+	PlayerID                 string    `json:"playerId,omitempty"`
 	SessionID                string    `json:"sessionId"`
 	PlayedAt                 string    `json:"playedAt"`
 	OpponentType             string    `json:"opponentType"`
@@ -72,10 +68,11 @@ const insert = `INSERT INTO game_history (
 	opponent_actual_location_lat, opponent_actual_location_lng,
 	opponent_identity_guess, opponent_correct_identity, opponent_distance_km,
 	opponent_model_family_guess, opponent_explanation,
-	opponent_guess_location_lat, opponent_guess_location_lng, transcript, message_count
+	opponent_guess_location_lat, opponent_guess_location_lng, transcript, message_count,
+	guess_place, opponent_guess_place
 ) VALUES (
 	$1,$2,$3,$4,$5,$6,$7,1,$8,$9,1,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-	$21,$22,$23,$24,$25,$26,$27,$28,$29
+	$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31
 ) ON CONFLICT (player_id,session_id) DO NOTHING`
 
 // PostgreSQL text and JSONB reject the null character, including inside a
@@ -125,14 +122,16 @@ func queuePlayer(batch *pgx.Batch, at time.Time, p session.PlayerResult) {
 		}
 	}
 	olat, olng := coords(other.Pin)
+	_, ownPlace := p.Places.Self.Result()
+	_, otherPlace := p.Places.Opponent.Result()
 	batch.Queue(insert, string(p.Player), v.GameID, at, string(r.Actual.Kind), nullable(r.Guess.Identity), r.Score.Read == 1,
 		r.Score.Read, string(r.Score.Type), r.Score.Round, r.Score.DistanceKM, nullable(r.Actual.Model), nullable(r.Guess.Model),
 		region, country, glat, glng, lat, lng, r.OwnLocation.Lat, r.OwnLocation.Lng,
 		nullable(other.Identity), correct, r.OpponentDistanceKM(), nullable(other.Model), nullable(r.OpponentExplanation),
-		olat, olng, transcript, len(transcript))
+		olat, olng, transcript, len(transcript), ownPlace, otherPlace)
 }
 
-const historySQL = `SELECT
+const historyColumns = `
 	session_id, played_at, opponent_type, identity_guess, correct_identity,
 	read_earned::float8, read_possible::float8, round_type, round_earned::float8, round_possible::float8,
 	distance_km, model_family, model_family_guess, actual_region, actual_country,
@@ -141,8 +140,9 @@ const historySQL = `SELECT
 	opponent_identity_guess, opponent_correct_identity, opponent_distance_km,
 	opponent_model_family_guess, opponent_explanation,
 	opponent_guess_location_lat, opponent_guess_location_lng,
-	guess_place, opponent_guess_place, transcript, message_count
-	FROM game_history WHERE player_id=$1 ORDER BY played_at DESC,id DESC LIMIT 100`
+	guess_place, opponent_guess_place, transcript, message_count`
+
+const historySQL = "SELECT ''::text," + historyColumns + " FROM game_history WHERE player_id=$1 ORDER BY played_at DESC,id DESC LIMIT 100"
 
 func (s *Store) History(ctx context.Context, id string) ([]Entry, error) {
 	out := []Entry{}
@@ -155,13 +155,44 @@ func (s *Store) History(ctx context.Context, id string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readHistory(rows)
+}
+
+// Only this authenticated query selects player IDs. Count and page use the
+// same snapshot even when a batch of new rounds commits between reads.
+func (s *Store) AdminHistory(ctx context.Context, filter string, limit, offset int64) (int64, []Entry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback(ctx)
+	const from = " FROM game_history WHERE $1::text='' OR strpos(lower(player_id),lower($1))>0"
+	var total int64
+	if err = tx.QueryRow(ctx, "SELECT count(*)"+from, filter).Scan(&total); err != nil {
+		return 0, nil, err
+	}
+	rows, err := tx.Query(ctx, "SELECT player_id,"+historyColumns+from+" ORDER BY played_at DESC,id DESC LIMIT $2 OFFSET $3", filter, limit, offset)
+	if err != nil {
+		return 0, nil, err
+	}
+	entries, err := readHistory(rows)
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, entries, tx.Commit(ctx)
+}
+
+func readHistory(rows pgx.Rows) ([]Entry, error) {
+	out := []Entry{}
 	defer rows.Close()
 	for rows.Next() {
 		var e Entry
 		var at time.Time
 		var glat, glng, lat, lng, mylat, mylng, olat, olng *float64
 		var place, other, chat []byte
-		if err := rows.Scan(&e.SessionID, &at, &e.OpponentType, &e.IdentityGuess, &e.CorrectIdentity,
+		if err := rows.Scan(&e.PlayerID, &e.SessionID, &at, &e.OpponentType, &e.IdentityGuess, &e.CorrectIdentity,
 			&e.ReadEarned, &e.ReadPossible, &e.RoundType, &e.RoundEarned, &e.RoundPossible,
 			&e.DistanceKM, &e.ModelFamily, &e.ModelFamilyGuess, &e.ActualRegion, &e.ActualCountry,
 			&glat, &glng, &lat, &lng, &mylat, &mylng, &e.OpponentIdentityGuess, &e.OpponentCorrectIdentity,

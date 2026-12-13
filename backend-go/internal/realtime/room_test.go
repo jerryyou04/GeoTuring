@@ -170,6 +170,14 @@ func TestParallelPairingAndShutdown(t *testing.T) {
 		clients[i] = connect(t, s)
 	}
 	var wg sync.WaitGroup
+	refresh := func() {
+		for range 4 {
+			if _, err := json.Marshal(s.AdminSnapshot()); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	wg.Go(refresh)
 	for i, c := range clients {
 		wg.Go(func() {
 			if !c.receive(joinPacket(fmt.Sprintf("player-%d", i))) {
@@ -181,6 +189,10 @@ func TestParallelPairingAndShutdown(t *testing.T) {
 	if s.sessions.Len() != count/2 {
 		t.Fatalf("wrong session count %d", s.sessions.Len())
 	}
+	if rooms := s.AdminSnapshot().(object)["rooms"].([]object); len(rooms) != count/2 {
+		t.Fatalf("monitor saw %d rooms", len(rooms))
+	}
+	wg.Go(refresh)
 	for _, c := range clients {
 		r := c.current.Load()
 		if match, ok := s.sessions.Active(c.player); !ok || r == nil || r.session != match {

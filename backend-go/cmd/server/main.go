@@ -11,6 +11,7 @@ import (
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/ai"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/realtime"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
@@ -43,7 +44,10 @@ func run() error {
 		}
 	}()
 	logger.Info("storage configured", "history", storage.HistoryEnabled(), "leaderboard", storage.LeaderboardEnabled())
-	sessions, err := session.NewManagerWithRecorder(cfg.MaxSessions, cfg.ResultRetention, storage.Recorder())
+	places := geo.New(os.Getenv)
+	defer places.Close()
+	logger.Info("optional services configured", "geocoding", places != nil, "admin", cfg.AdminPath != "")
+	sessions, err := session.NewManagerWithServices(cfg.MaxSessions, cfg.ResultRetention, storage.Recorder(), places)
 	if err != nil {
 		return fmt.Errorf("sessions: %w", err)
 	}
@@ -56,7 +60,7 @@ func run() error {
 	defer opponents.Close()
 	options := opponents.Options()
 	logger.Info("AI opponents configured", "enabled", options.Jobs != nil, "guesses", options.GuessEnabled)
-	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, options)
+	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, options, cfg.AdminPath != "")
 	defer sockets.Close()
 	server := httpserver.New(cfg, sockets, storage)
 	server.RegisterOnShutdown(sockets.Close)

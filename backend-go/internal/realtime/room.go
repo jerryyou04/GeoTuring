@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
 
@@ -38,6 +39,9 @@ func (r *room) resume(c *client) {
 		old.emit("session:superseded", object{"sessionId": r.session.ID()})
 	}
 	seat.client = c
+	if r.admin != nil {
+		r.admin.people[c.player].socket = c.id
+	}
 	seat.revision = rev
 	c.current.Store(r)
 	c.emit("session:resumed", resumed(v))
@@ -47,7 +51,7 @@ func (r *room) resume(c *client) {
 		c.emit("turn:update", turn(v.State))
 	}
 	if v.Result != nil {
-		c.emit("session:result", result(v.State, v.Result))
+		r.reveal(seat, v.State, v.Result, true)
 	}
 }
 
@@ -110,6 +114,9 @@ func (r *room) command(c *client, name, ackID string, p payload) {
 func (r *room) forward(u session.Update) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.admin != nil {
+		r.admin.update(u)
+	}
 	for _, d := range u.Deliveries {
 		seat := r.players[d.Player]
 		if seat == nil || seat.client == nil || u.Revision <= seat.revision {
@@ -141,13 +148,65 @@ func (r *room) forward(u session.Update) {
 				c.emit("session:ended", object{"sessionId": d.State.GameID, "serverNow": time.Now().UnixMilli(), "message": abortText(event.Reason)})
 			case game.ResultAvailable:
 				if event.Player == d.Player {
-					c.emit("session:result", result(d.State, d.Result))
+					r.reveal(seat, d.State, d.Result, true)
 				}
 			case game.OpponentGuessAvailable:
 				if event.Player == d.Player {
-					c.emit("opponent:guess", opponent(d.State.GameID, d.Result))
+					r.reveal(seat, d.State, d.Result, false)
 				}
 			}
 		}
 	}
+}
+
+// Only subscribe after the corresponding guess is visible to this seat.
+// Holding the room lock orders a fast lookup behind the initial reveal.
+func (r *room) reveal(seat *seat, state game.State, res *game.Result, full bool) {
+	c := seat.client
+	places := r.session.Places(c.player)
+	var data object
+	event := "opponent:guess"
+	if full {
+		event = "session:result"
+		data = result(state, res)
+		r.label(seat, data["guess"], places.Self, 0, "self")
+	} else {
+		data = opponent(state.GameID, res)
+	}
+	r.label(seat, data["opponentGuess"], places.Opponent, 1, "opponent")
+	c.emit(event, data)
+}
+
+func (r *room) label(seat *seat, raw any, l *geo.Lookup, index int, target string) {
+	g, _ := raw.(object)
+	if g == nil || g["locationGuess"] == nil || l == nil {
+		return
+	}
+	status, place := l.Result()
+	g["locationPlaceStatus"], g["locationPlace"] = status, place
+	if status != "pending" {
+		seat.pending[index] = nil
+		return
+	}
+	if seat.pending[index] == l {
+		return
+	}
+	seat.pending[index] = l
+	seat.client.server.wg.Go(func() {
+		select {
+		case <-r.session.Done():
+			return
+		case <-l.Done():
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if seat.pending[index] != l {
+			return
+		}
+		seat.pending[index] = nil
+		if c := seat.client; c != nil && c.current.Load() == r {
+			status, place := l.Result()
+			c.emit("guess:place", object{"sessionId": r.session.ID(), "target": target, "status": status, "place": place})
+		}
+	})
 }

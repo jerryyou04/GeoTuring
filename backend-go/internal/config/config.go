@@ -1,10 +1,13 @@
 package config
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +22,15 @@ type Config struct {
 	MaxSessions     int
 	MaxConnections  int
 	ResultRetention time.Duration
+	AdminPath       string
+	adminHash       [32]byte
+}
+
+var adminSlug = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
+
+func (c Config) ValidAdminPassword(password string) bool {
+	hash := sha256.Sum256([]byte(password))
+	return c.AdminPath != "" && subtle.ConstantTimeCompare(hash[:], c.adminHash[:]) == 1
 }
 
 func Load() (Config, error) {
@@ -36,6 +48,15 @@ func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Port:           value("PORT", "3001"),
 		FrontendOrigin: value("FRONTEND_URL", "http://localhost:5173"),
+	}
+	if slug := value("ADMIN_URL", ""); slug != "" {
+		if !adminSlug.MatchString(slug) || strings.EqualFold(slug, "history") || strings.EqualFold(slug, "leaderboard") {
+			return Config{}, fmt.Errorf("ADMIN_URL must be a single non-reserved URL segment of 1–128 letters, digits, underscores or hyphens")
+		}
+		if password := getenv("ADMIN_PASSWORD"); strings.TrimSpace(password) != "" {
+			cfg.AdminPath = "/admin/" + slug
+			cfg.adminHash = sha256.Sum256([]byte(password))
+		}
 	}
 	port, err := strconv.Atoi(cfg.Port)
 	if err != nil || port < 1 || port > 65535 {

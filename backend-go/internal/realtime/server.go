@@ -29,6 +29,7 @@ type Server struct {
 	sessions *session.Manager
 	rules    game.Rules
 	ai       AIOptions
+	monitor  bool
 
 	mu      sync.Mutex
 	clients map[string]*client
@@ -40,9 +41,11 @@ type Server struct {
 
 // New accepts an optional AI work queue. A nil channel means human matches
 // only. A worker must keep the channel open until Close returns.
-func New(origin string, limit int, m *session.Manager, ai AIOptions) *Server {
+// Set monitor only when the admin console is configured.
+func New(origin string, limit int, m *session.Manager, ai AIOptions, monitor bool) *Server {
 	s := &Server{
-		origin: origin, limit: limit, sessions: m, rules: game.DefaultRules(), ai: ai,
+		monitor: monitor,
+		origin:  origin, limit: limit, sessions: m, rules: game.DefaultRules(), ai: ai,
 		clients: make(map[string]*client), rooms: make(map[string]*room), done: make(chan struct{}),
 		queue: newMatchQueue(limit),
 	}

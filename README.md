@@ -48,9 +48,11 @@ shared session state and coordination between Socket.IO servers.
 ## Go backend development
 
 The [Go backend](backend-go/README.md) supports human matches, queue recovery,
-[OpenRouter opponents](backend-go/README.md#ai-opponents), and optional
+[OpenRouter opponents](backend-go/README.md#ai-opponents),
+[place labels](backend-go/README.md#place-labels),
 [PostgreSQL history and Redis rankings](backend-go/README.md#history-and-leaderboard)
-on port `3001` with the existing frontend. See the [local play
+and the [admin console](backend-go/README.md#admin-console).
+It runs on port `3001` with the existing frontend. See the [local play
 instructions](backend-go/README.md#play-a-local-human-round) to opt in.
 Production and the default frontend configuration still use the Node backend
 in `backend/`. Go development requires Go 1.27 or newer.

@@ -88,8 +88,15 @@ func TestBrowserClientOpenRouter(t *testing.T) {
 	}
 	defer m.Close()
 	const origin = "http://localhost:5173"
-	s := realtime.New(origin, 4, m, pool.Options())
-	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s, nil).Handler)
+	s := realtime.New(origin, 4, m, pool.Options(), true)
+	t.Setenv("ADMIN_URL", "test-console")
+	t.Setenv("ADMIN_PASSWORD", "fixture")
+	cfgHTTP, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgHTTP.FrontendOrigin = origin
+	h := httptest.NewServer(httpserver.New(cfgHTTP, s, nil).Handler)
 	defer h.Close()
 	defer s.Close()
 	cmd := exec.CommandContext(ctx, node, "../realtime/testdata/browser.cjs", h.URL, origin, "provider")

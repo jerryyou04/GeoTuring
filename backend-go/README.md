@@ -1,10 +1,9 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 7 adds [PostgreSQL history and Redis rankings](#history-and-leaderboard)
-for completed human and AI rounds. The [game engine](internal/game/) and
-[session manager](internal/session/) still run in one process. Production
-still uses Node.
+Phase 8 adds [place labels](#place-labels) for map guesses and supports
+the existing [admin console](#admin-console). The [game engine](internal/game/)
+and [session manager](internal/session/) still run in one process.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -14,7 +13,8 @@ standard library. Integration tests also use Node.js.
 
 Check the environment before starting. If `DATABASE_URL` is set, the server
 initializes the history schema and records completed games. Use dedicated
-development services or leave both storage URLs empty for local-only play.
+development services or leave both storage URLs empty. Set
+`GEOCODING_ENABLED=false` to keep map guesses local.
 From the repository root:
 
 ```powershell
@@ -83,7 +83,8 @@ leaderboard and store names. New scores require PostgreSQL.
   Rows contain the player's view of the chat, final guesses, scores and
   map coordinates. Only the sender's view includes their message retry IDs.
   A missed guess still settles the round. Aborted games leave no rows.
-  Older place labels are readable. New games await geocoding in Phase 8.
+  Both views include any resolved place labels. The writer can save other
+  rounds while one round waits for a lookup.
 - The browser's anonymous player ID remains the credential for reading
   history and changing a name. Anyone with the ID can perform those actions.
   Rankings omit IDs and show a nickname or the existing short fallback name.
@@ -97,6 +98,53 @@ leaderboard and store names. New scores require PostgreSQL.
   backoff. Shutdown allows up to `SHUTDOWN_TIMEOUT` for storage to drain
   after the game owners stop. A crash or expired shutdown window can lose
   uncommitted results. A later restart rebuilds rankings from committed rows.
+
+## Place labels
+
+After the engine accepts a valid map pin, the [resolver](internal/geo/) sends
+the submitted coordinates to the configured provider. This applies to both
+human and AI guesses. The player's IP location, browser ID and chat stay out
+of these requests. Set `GEOCODING_ENABLED=false` to disable lookups.
+
+Scores appear immediately. An unresolved pin has `locationPlaceStatus` set
+to `pending`. The browser gets a `guess:place` update with the session ID,
+target (`self` or `opponent`), status and place. Each player sees the
+opponent's label only once the game reveals the opponent's guess. Reconnecting
+restores the latest status. Water, distant results, errors and timeouts leave
+the label unavailable and preserve the score.
+
+Set `GEOAPIFY_API_KEY` to use Geoapify. Otherwise Go uses Nominatim with at
+most one request start per second per process. Use a managed provider for
+higher traffic. Only point `GEOCODING_BASE_URL` at a trusted endpoint since
+it receives coordinates and any configured provider key.
+
+The process shares requests within a 0.01° grid cell, keeps up to 500 cached
+results and limits outstanding lookups to 32 distinct cells. The default
+2.5-second deadline includes queue time. Excess work returns unavailable.
+Labels expire after 30 days and empty results after one day. Transient
+failures can be retried on the next guess. See the [example settings](.env.example)
+for overrides and the [shared provider guidance](../docs/configuration.md#reverse-geocoding-options).
+
+## Admin console
+
+Configure `ADMIN_URL` and `ADMIN_PASSWORD` in the Go process environment.
+Both must be nonblank. Use a single segment of 1–128 letters, digits, hyphens
+or underscores, excluding `history` and `leaderboard`. Follow the local play
+instructions and visit `http://localhost:5173/<ADMIN_URL>` in the frontend.
+Keep the password out of frontend settings. Use HTTPS outside local development.
+
+| Endpoint under `/admin/<ADMIN_URL>` | Access and response |
+| --- | --- |
+| `GET /status` | Confirms that the candidate path is enabled |
+| `POST /login` | Accepts a JSON password and returns a bearer token and expiration in Unix milliseconds |
+| `GET /rooms` | Requires a token. Shows this process's queue, rooms, rough locations, transcripts and AI status |
+| `GET /history` | Requires a token. Shows PostgreSQL history with player IDs and transcripts. Supports `page`, `pageSize` (up to 100) and a case-insensitive partial `playerId` filter |
+
+Tokens last 12 hours and expire on process restart. The rooms view includes
+completed games during result retention. The history endpoint returns
+`enabled: false` when PostgreSQL is disabled. Access to admin history also
+grants access to the browser IDs used for seat recovery. Treat the console
+and tokens as privileged.
 
 ## Real-time protocol
 
@@ -120,8 +168,8 @@ namespaces and in-place polling upgrades are outside this implementation.
   no independent account authentication.
 - A resume snapshot includes an internal revision. The transport skips
   earlier queued updates for that seat. Private results and later opponent
-  guesses are delivered separately. Place names stay unavailable until
-  geocoding is connected.
+  guesses are delivered separately. [Place labels](#place-labels) follow
+  the same visibility rules.
 - Incoming payloads are limited to 16 KiB. Each connection has a 64-frame
   output queue. A stalled client disconnects and can resume from the
   authoritative game state. Heartbeats run every 10 seconds with a
@@ -170,8 +218,8 @@ requests use the configured OpenRouter account and can incur charges.
   `longitude` for a human, `model` for an AI, and a short `reason`.
 - OpenRouter receives the configured prompts and recent chat text. Chat
   requests also carry a random per-match key, separate from the browser
-  session ID. Player IDs, location metadata, client message IDs and submitted
-  guesses stay on the server. Anything a player types can be part of the text.
+  session ID. OpenRouter receives no player IDs, location metadata, client
+  message IDs or submitted guesses. Anything a player types can be part of the text.
 - A failed chat request ends the game without a score. A failed final guess
   gets one retry within the original guessing window. If both fail, the
   player's score stands. Locking, expiry and shutdown cancel obsolete work.
@@ -321,8 +369,9 @@ and plays through the final reveal against a scripted worker.
 `TestBrowserClientOpenRouter` exercises the Go worker with simulated HTTP
 responses, including a provider outage. These tests skip when Node or the
 frontend dependency is missing. `TestNodeOpenRouterParity` compares request
-bodies with the existing Node adapter for all four families. No provider
-credentials or external calls are needed.
+bodies with the existing Node adapter for all four families. `TestPlaceParity`
+checks label parsing against Node. No provider credentials or external calls
+are needed.
 
 ```powershell
 go test -count=1 -v -run 'TestBrowserClient|TestNodeOpenRouterParity' ./internal/realtime ./internal/ai
@@ -343,7 +392,8 @@ go test -count=1 -v ./internal/store
 
 The test covers transaction rollback and retry, Redis outages and reseeding,
 older history rows and AI guesses. With the frontend dependency installed,
-it also plays a full Socket.IO round and checks both players' private histories.
+it also plays a full Socket.IO round, reconnects during a simulated lookup,
+and checks private histories, admin snapshots and archive pagination.
 
 Run the fuzz targets individually and measure the cost of an eight-message
 round with final snapshots using the following commands.
@@ -368,14 +418,14 @@ cmd/server/           Process entry point, logging, and OS signals
 internal/ai/          OpenRouter requests, persona, timing, and opponent decisions
 internal/config/      Validated environment configuration
 internal/game/        Round rules, events, player views, and simulations
+internal/geo/         Reverse geocoding, bounded cache and provider throttling
 internal/httpserver/  HTTP routes, CORS, and server lifecycle
 internal/realtime/    Socket transport, matchmaking, player attachments and AI jobs
 internal/session/     Game registry, serialized commands, timers, and cleanup
 internal/store/       PostgreSQL history, batched writes, and Redis leaderboard
 ```
 
-Phase 8 will cover geocoding and admin features. Cross-server recovery remains
-future work.
+Cross-server matchmaking, recovery and monitoring remain future work.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.

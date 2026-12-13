@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/realtime"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
@@ -234,8 +236,30 @@ func eventually(t *testing.T, check func() bool) {
 	}
 }
 
+func places(t *testing.T, release <-chan struct{}) *geo.Resolver {
+	t.Helper()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("lat") != "43.7" || q.Get("lon") != "-79.3" {
+			t.Error("unexpected lookup")
+		}
+		if release != nil {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		fmt.Fprint(w, `{"address":{"city":"Toronto","state":"Ontario","country":"Canada","country_code":"ca"}}`)
+	}))
+	t.Cleanup(provider.Close)
+	env := map[string]string{"GEOCODING_BASE_URL": provider.URL, "GEOCODING_TIMEOUT_MS": "10000"}
+	resolver := geo.New(func(k string) string { return env[k] })
+	t.Cleanup(resolver.Close)
+	return resolver
+}
+
 func testAIRound(t *testing.T, s *store.Store, r *miniredis.Miniredis) {
-	m, err := session.NewManagerWithRecorder(10, time.Minute, s.Recorder())
+	m, err := session.NewManagerWithServices(10, time.Minute, s.Recorder(), places(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +315,7 @@ func testAIRound(t *testing.T, s *store.Store, r *miniredis.Miniredis) {
 	r.SetError("")
 	if entry.ModelFamily == nil || *entry.ModelFamily != "Claude" || entry.RoundEarned != 1 || entry.OpponentExplanation == nil ||
 		*entry.OpponentExplanation != "Local clues" || entry.OpponentDistanceKM == nil || *entry.OpponentDistanceKM != 0 ||
+		entry.GuessPlace != nil || entry.OpponentGuessPlace == nil || entry.OpponentGuessPlace.City != "Toronto" ||
 		entry.ActualLocation != nil || entry.OpponentActualLocation.Lat != 43.7 || len(entry.Transcript) != 2 || entry.Transcript[0].Text != "a�b" {
 		t.Fatalf("bad AI history: %+v", entry)
 	}
@@ -312,18 +337,29 @@ func testBrowserRound(t *testing.T, s *store.Store) {
 	if probe.Run() != nil {
 		t.Skip("install frontend dependencies for the browser test")
 	}
-	m, err := session.NewManagerWithRecorder(10, time.Minute, s.Recorder())
+	release := make(chan struct{})
+	m, err := session.NewManagerWithServices(10, time.Minute, s.Recorder(), places(t, release))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
 	const origin = "http://localhost:5173"
-	socket := realtime.New(origin, 12, m, realtime.AIOptions{})
-	handler := httpserver.New(config.Config{FrontendOrigin: origin}, socket, s).Handler
-	h := httptest.NewServer(handler)
+	t.Setenv("ADMIN_URL", "test-console")
+	t.Setenv("ADMIN_PASSWORD", "fixture")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FrontendOrigin = origin
+	socket := realtime.New(origin, 12, m, realtime.AIOptions{}, true)
+	handler := httpserver.New(cfg, socket, s).Handler
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+	mux.HandleFunc("POST /release", func(w http.ResponseWriter, r *http.Request) { close(release) })
+	h := httptest.NewServer(mux)
 	defer h.Close()
 	defer socket.Close()
-	if out, err := exec.CommandContext(ctx, node, "../realtime/testdata/browser.cjs", h.URL, origin, "human").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, node, "../realtime/testdata/browser.cjs", h.URL, origin, "archive").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
 	var sessionID string
@@ -343,6 +379,13 @@ func testBrowserRound(t *testing.T, s *store.Store) {
 		}
 		if row["sessionId"] != sessionID || row["messageCount"] != 4. || row["playerId"] != nil || row["opponentType"] != "Human" ||
 			row["correctIdentity"] == row["opponentCorrectIdentity"] {
+			t.Fatal(row)
+		}
+		own, other := row["guessPlace"], row["opponentGuessPlace"]
+		if row["identityGuess"] != "Human" {
+			own, other = other, own
+		}
+		if other != nil || own == nil || own.(map[string]any)["label"] != "Toronto, Ontario, Canada" {
 			t.Fatal(row)
 		}
 		for _, item := range row["transcript"].([]any) {
