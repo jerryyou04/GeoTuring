@@ -1,9 +1,9 @@
 # GeoTuring Go backend
 
 The Go backend runs alongside the production Node backend in `../backend/`.
-Phase 8 adds [place labels](#place-labels) for map guesses and supports
-the existing [admin console](#admin-console). The [game engine](internal/game/)
-and [session manager](internal/session/) still run in one process.
+Phase 9 adds optional [cluster mode](#cluster-mode). Multiple Go servers can
+match players, route reconnects and share an admin dashboard. The default
+remains a single server.
 
 Requires **Go 1.27 or newer**. The WebSocket transport uses
 `github.com/coder/websocket`. The engine and session manager use the
@@ -64,6 +64,67 @@ The API and socket URLs now point at the same Go process. With storage
 configured, check `/history` and `/leaderboard` after the final reveal.
 Restart Vite with the original environment to return to Node.
 
+## Cluster mode
+
+Leave all three settings empty for single-server play. To run multiple
+replicas, configure all three in the Go process environment on each server.
+
+| Setting | Value |
+| --- | --- |
+| `CLUSTER_REDIS_URL` | Same dedicated Redis database on every replica. Use one writable primary with Lua enabled, no eviction and no unrelated writers. The scripts use multiple keys and require a single Redis shard. |
+| `CLUSTER_ADVERTISE_URL` | Unique private HTTP(S) origin for this replica, including any nonstandard port, without a trailing slash. Every other replica must be able to reach this exact process. |
+| `CLUSTER_SECRET` | Same high-entropy random secret on every replica, at least 32 bytes. Keep it out of frontend settings, logs and version control. |
+
+For local testing, use two terminals with different `PORT` values such as
+`3001` and `3002`. Set the corresponding private origins to
+`http://127.0.0.1:3001` and `http://127.0.0.1:3002`. Supply the same secret
+and Redis database to both. The [two-process test](#verify-and-build)
+automates this without needing a locally installed Redis server.
+
+In a deployment, expose the public API and Socket.IO through a load balancer
+with WebSocket support. Keep `/socket.io/cluster/` private at the edge. Use
+TLS for traffic between hosts and for Redis. Point the frontend at the load
+balancer. No sticky sessions are required. Consistent routing for long polling
+reduces proxy traffic. Keep the same frontend origin, database, leaderboard,
+AI, admin and retention settings on each server. `REDIS_URL` controls the
+leaderboard separately from `CLUSTER_REDIS_URL`.
+
+### How a match is routed
+
+1. A [Redis script](internal/cluster/queue.lua) atomically checks the
+   player's current game, handles queue recovery and pairs the next two
+   players. A disconnected ticket retains its rough location and original AI
+   deadline for five seconds. Waiting connections check for a match every
+   80 ms. The same script resolves races with AI fallback and cancellation.
+2. The server receiving the second player reserves the game locally and
+   publishes its route. For AI rounds the player's server owns the game.
+   Unpublished reservations expire in six seconds. Each server must have
+   capacity for the matches it accepts. A full owner can reject a match.
+3. The owner runs the timers, AI turns, scoring, reveals and history writes.
+   A remote player uses a private WebSocket between the receiving server and
+   the owner. Redis stores queue metadata and routing records. Chat and game
+   commands travel directly between servers. A reconnect through any healthy
+   server reaches the same owner, including during result retention.
+4. The admin endpoint requests one snapshot per live server and returns a
+   combined view. If a member cannot respond, the endpoint returns 503 to
+   avoid showing a partial count. The login token works across replicas.
+
+### Failure and capacity limits
+
+Each process registers a unique boot ID and renews its 15-second Redis lease
+every three seconds. When Redis is unreachable, new matches and reconnects
+cannot be coordinated. A server that cannot renew stops serving before the
+lease expires. After an owner disappears, stale routes expire and players
+can queue again. **An owner crash loses its in-memory games and retained
+results.** Committed history remains available. Allow live games to finish
+before removing owners during maintenance.
+
+Size `MAX_SESSIONS` and `AI_MAX_CONCURRENT_REQUESTS` per process.
+`MAX_CONNECTIONS` limits public connections and independently limits incoming
+private seat connections to the same number. Budget for outbound connections
+as well. The cluster shares one public Nominatim request budget. When it is
+busy a map guess can keep its score without a place label.
+
 ## History and leaderboard
 
 Set `DATABASE_URL` to a PostgreSQL connection string in the server environment.
@@ -77,7 +138,8 @@ services configured, Go populates Redis from PostgreSQL at startup and
 refreshes the affected players after each committed batch. It writes absolute
 game counts and identity scores into `lb:games` and `lb:read`. Names in
 `lb:names` survive a score rebuild. Redis alone can serve an existing
-leaderboard and store names. New scores require PostgreSQL.
+leaderboard and store names. New scores require PostgreSQL. Score updates
+assume append-only history. Redis rejects older counts from a slower replica.
 
 - Each completed game saves one row per human in the same transaction.
   Rows contain the player's view of the chat, final guesses, scores and
@@ -114,7 +176,7 @@ restores the latest status. Water, distant results, errors and timeouts leave
 the label unavailable and preserve the score.
 
 Set `GEOAPIFY_API_KEY` to use Geoapify. Otherwise Go uses Nominatim with at
-most one request start per second per process. Use a managed provider for
+most one request start per second across a deployment. Use a managed provider for
 higher traffic. Only point `GEOCODING_BASE_URL` at a trusted endpoint since
 it receives coordinates and any configured provider key.
 
@@ -137,10 +199,11 @@ Keep the password out of frontend settings. Use HTTPS outside local development.
 | --- | --- |
 | `GET /status` | Confirms that the candidate path is enabled |
 | `POST /login` | Accepts a JSON password and returns a bearer token and expiration in Unix milliseconds |
-| `GET /rooms` | Requires a token. Shows this process's queue, rooms, rough locations, transcripts and AI status |
+| `GET /rooms` | Requires a token. Shows the queue, rooms, rough locations, transcripts and AI status across connected replicas |
 | `GET /history` | Requires a token. Shows PostgreSQL history with player IDs and transcripts. Supports `page`, `pageSize` (up to 100) and a case-insensitive partial `playerId` filter |
 
-Tokens last 12 hours and expire on process restart. The rooms view includes
+Tokens last 12 hours. A single-server restart invalidates them. In cluster
+mode, rotating the shared secret or admin credentials invalidates them. The rooms view includes
 completed games during result retention. The history endpoint returns
 `enabled: false` when PostgreSQL is disabled. Access to admin history also
 grants access to the browser IDs used for seat recovery. Treat the console
@@ -183,7 +246,7 @@ player ID to recover the original `queuedAt`, rounded location and fallback
 deadline. Disconnected players cannot be paired, and everyone else can keep
 matching. After expiry a fresh search requires a valid location.
 
-The [queue](internal/realtime/queue.go) keeps at most one connected player
+The [single-server queue](internal/realtime/queue.go) keeps at most one connected player
 waiting. It indexes disconnected entries by player ID and expires them in
 disconnect order. One timer covers the entire queue. At most `MAX_CONNECTIONS`
 disconnected entries are kept per process, evicting the oldest first.
@@ -380,6 +443,20 @@ go test -count=1 -v -run 'TestBrowserClient|TestNodeOpenRouterParity' ./internal
 After changing the location pools in `../backend/ai/common.js`, regenerate
 the Go copy with `go generate ./internal/ai` using Node.
 
+Cluster tests use an in-process Redis emulator and real loopback HTTP and
+WebSocket connections. With Node and the frontend dependencies installed,
+run the following to include two separate Go server processes.
+
+```powershell
+$env:GEOTURING_TEST_CLUSTER = "1"
+go test -count=1 -v -run 'TestCluster|TestAtomicPairing|TestOwnerLoss' ./cmd/server ./internal/cluster ./internal/realtime
+```
+
+The browser plays a full round across replicas, replaces a socket, recovers
+the result, and rematches with the other owner. Separate tests exercise
+polling across replicas, queue recovery, AI fallback and lease loss.
+Validate with the intended Redis service and load balancer before rollout.
+
 Storage tests use an in-process Redis test server. For the PostgreSQL
 integration test, put `initdb` and `pg_ctl` on PATH and run the following
 from `backend-go/`. The test creates a disposable cluster on loopback with a
@@ -416,6 +493,7 @@ and storage. Their results do not measure simultaneous player capacity.
 ```text
 cmd/server/           Process entry point, logging, and OS signals
 internal/ai/          OpenRouter requests, persona, timing, and opponent decisions
+internal/cluster/     Redis leases, matchmaking and session routing
 internal/config/      Validated environment configuration
 internal/game/        Round rules, events, player views, and simulations
 internal/geo/         Reverse geocoding, bounded cache and provider throttling
@@ -425,7 +503,8 @@ internal/session/     Game registry, serialized commands, timers, and cleanup
 internal/store/       PostgreSQL history, batched writes, and Redis leaderboard
 ```
 
-Cross-server matchmaking, recovery and monitoring remain future work.
+The next phase should measure sustained load, recovery under failure and
+deployment readiness on the intended infrastructure.
 
 Keep the Node backend runnable as a reference until gameplay parity, failure
 handling, and equivalent-workload performance checks justify switching deployment.

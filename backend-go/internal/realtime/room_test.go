@@ -189,7 +189,7 @@ func TestParallelPairingAndShutdown(t *testing.T) {
 	if s.sessions.Len() != count/2 {
 		t.Fatalf("wrong session count %d", s.sessions.Len())
 	}
-	if rooms := s.AdminSnapshot().(object)["rooms"].([]object); len(rooms) != count/2 {
+	if rooms := s.AdminSnapshot().Rooms; len(rooms) != count/2 {
 		t.Fatalf("monitor saw %d rooms", len(rooms))
 	}
 	wg.Go(refresh)

@@ -14,7 +14,7 @@ const (
 	namesKey = "lb:names"
 )
 
-// A single consumer publishes absolute counts, including after startup or
+// Each process publishes absolute counts, including after startup or
 // a Redis outage. Duplicate inserts and uncertain commits cannot inflate
 // rankings. Display names live in their own hash and survive reseeding.
 func (s *Store) refresh(ctx context.Context) {
@@ -49,6 +49,19 @@ func (s *Store) refresh(ctx context.Context) {
 	}
 }
 
+// Game history is append-only. An older PostgreSQL snapshot from a slower
+// replica must not undo a newer game's count or its associated accuracy.
+var publishScores = redis.NewScript(`
+for i=1,#ARGV,3 do
+ local id=ARGV[i]
+ local count=redis.call('zscore',KEYS[1],id)
+ if not count or tonumber(count)<=tonumber(ARGV[i+1]) then
+  redis.call('zadd',KEYS[1],ARGV[i+1],id)
+  redis.call('hset',KEYS[2],id,ARGV[i+2])
+ end
+end
+return 1`)
+
 func (s *Store) syncScores(ctx context.Context, ids []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -63,18 +76,13 @@ func (s *Store) syncScores(ctx context.Context, ids []string) error {
 		return err
 	}
 	defer rows.Close()
-	scores := make([]redis.Z, 0, 256)
-	reads := make([]any, 0, 512)
+	scores := make([]any, 0, 3*256)
 	flush := func() error {
 		if len(scores) == 0 {
 			return nil
 		}
-		_, err := s.cache.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.ZAdd(ctx, gamesKey, scores...)
-			p.HSet(ctx, readsKey, reads...)
-			return nil
-		})
-		scores, reads = scores[:0], reads[:0]
+		err := publishScores.Run(ctx, s.cache, []string{gamesKey, readsKey}, scores...).Err()
+		scores = scores[:0]
 		return err
 	}
 	for rows.Next() {
@@ -83,8 +91,7 @@ func (s *Store) syncScores(ctx context.Context, ids []string) error {
 		if err := rows.Scan(&id, &games, &sum); err != nil {
 			return err
 		}
-		scores = append(scores, redis.Z{Score: float64(games), Member: id})
-		reads = append(reads, id, sum)
+		scores = append(scores, id, games, sum)
 		if len(scores) == cap(scores) {
 			if err := flush(); err != nil {
 				return err

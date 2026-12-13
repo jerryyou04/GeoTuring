@@ -4,14 +4,15 @@ const { createRequire } = require("node:module");
 const path = require("node:path");
 const frontend = createRequire(path.resolve(__dirname, "../../../../frontend/package.json"));
 const { io } = frontend("socket.io-client");
-const [url, origin, scenario] = process.argv.slice(2);
+const [url, origin, scenario, otherURL = url] = process.argv.slice(2);
+const cluster = scenario === "cluster";
 const sockets = [];
 const location = { lat: 43.66, lng: -79.35, region: "Ontario", country: "Canada" };
 const archive = scenario === "archive";
 
 async function adminClient() {
   const base = url + "/admin/test-console/";
-  const login = await fetch(base + "login", {
+  const login = await fetch(otherURL + "/admin/test-console/login", {
     method:"POST", headers:{ Origin:origin, "Content-Type":"application/json" },
     body:JSON.stringify({password:"fixture"}),
   });
@@ -39,8 +40,8 @@ function wait(socket, name, test = () => true) {
     socket.on(name, handler);
   });
 }
-async function connect(player, transports) {
-  const socket = io(url, { transports, tryAllTransports: true, autoConnect: false,
+async function connect(player, transports, endpoint = url) {
+  const socket = io(endpoint, { transports, tryAllTransports: true, autoConnect: false,
     forceNew: true, reconnection: false, extraHeaders: {Origin:origin} });
   sockets.push(socket);
   socket.player = player;
@@ -61,9 +62,9 @@ async function send(socket, sessionId, id, text, requestId = id) {
   });
 }
 async function run() {
-  const admin = archive && await adminClient();
+  const admin = (archive || cluster) && await adminClient();
   const a = await connect("player-A", ["websocket", "polling"]);
-  const b = await connect("player-B", ["polling"]);
+  const b = await connect("player-B", ["polling"], otherURL);
   const missing = wait(a, "session:resume_failed");
   a.emit("session:resume", {playerId:a.player});
   assert.equal((await missing).reason, "not_found");
@@ -188,6 +189,8 @@ async function run() {
     assert.ok(room.participants.find(p => p.socketId === final.id && p.submitted && !p.disconnected));
     assert.ok(room.participants.find(p => p.socketId === second.id && !p.submitted));
     assert.doesNotMatch(JSON.stringify(room), /player-[AB]|clientMessageId|locationGuess/);
+  }
+  if (archive) {
     const update = wait(final, "guess:place");
     await fetch(url+"/release", {method:"POST"});
     assert.deepEqual(await update, { sessionId, target:"self", status:"resolved",
@@ -201,13 +204,30 @@ async function run() {
   assert.equal(complete.correctIdentity,false);
   assert.equal(complete.opponentPending,false);
   assert.equal(complete.opponentGuess.identityGuess,"Human");
-  if (admin) assert.equal(complete.opponentGuess.locationPlace.label, "Toronto, Ontario, Canada");
+  if (archive) assert.equal(complete.opponentGuess.locationPlace.label, "Toronto, Ontario, Canada");
   assert.equal((await fill).opponentGuess.modelFamilyGuess,"Claude");
   const recovery = await connect(second.player,["websocket"]);
   const retained = wait(recovery,"session:result");
   recovery.emit("session:resume",{sessionId,playerId:second.player});
   assert.deepEqual(await retained,complete);
-  if (admin) {
+  if (cluster) {
+    assert.equal((await admin("rooms")).instances, 2);
+    // Reverse the order of arrival so the other replica owns the rematch.
+    const retry = await connect(first.player,["websocket"],otherURL);
+    const queued = wait(retry, "queue:status", s => s.status === "searching");
+    retry.emit("queue:join",{playerId:first.player, location});
+    await queued;
+    const pair = Promise.all([wait(retry,"session:created"),wait(recovery,"session:created")]);
+    recovery.emit("queue:join",{playerId:second.player, location});
+    const [one,two] = await pair;
+    assert.equal(one.sessionId,two.sessionId);
+    assert.notEqual(one.sessionId,sessionId);
+    const snapshot = await admin("rooms");
+    assert.deepEqual(snapshot.rooms.map(r=>r.id).sort(),[sessionId,one.sessionId].sort());
+    assert.equal(snapshot.waiting.length,0);
+    console.log("Cross-server play, reconnect, retained results, rematch and shared admin view passed");
+  }
+  if (archive) {
     let result;
     for (let i=0; i<100; ++i) {
       result = await admin("history?playerId=PLAYER-b&pageSize=200");
@@ -233,7 +253,7 @@ async function fallback() {
   const original = await search;
   old.disconnect();
 
-  const c = await connect(old.player, ["polling"]);
+  const c = await connect(old.player, ["polling"], otherURL);
   const resumed = wait(c, "queue:status", s => s.status === "searching");
   const found = wait(c, "queue:status", s => s.status === "found");
   const created = wait(c, "session:created");

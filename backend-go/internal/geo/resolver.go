@@ -59,6 +59,7 @@ type cached struct {
 }
 
 type Resolver struct {
+	allow                       func(context.Context) bool
 	key, endpoint, agent        string
 	timeout, positive, negative time.Duration
 	grid, maxDistance           float64
@@ -75,6 +76,11 @@ type Resolver struct {
 }
 
 func New(getenv func(string) string) *Resolver {
+	return NewWithLimit(getenv, nil)
+}
+
+// NewWithLimit coordinates the public Nominatim limit across replicas.
+func NewWithLimit(getenv func(string) string, allow func(context.Context) bool) *Resolver {
 	get := func(name string) string { return strings.TrimSpace(getenv(name)) }
 	if strings.EqualFold(get("GEOCODING_ENABLED"), "false") {
 		return nil
@@ -93,7 +99,8 @@ func New(getenv func(string) string) *Resolver {
 	transport.MaxIdleConnsPerHost = maxPending
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
-		ctx: ctx, cancel: cancel,
+		allow: allow,
+		ctx:   ctx, cancel: cancel,
 		key: get("GEOAPIFY_API_KEY"), endpoint: get("GEOCODING_BASE_URL"), agent: get("GEOCODING_USER_AGENT"),
 		timeout:     ms("GEOCODING_TIMEOUT_MS", 2500, 100, 15000),
 		positive:    ms("GEOCODING_CACHE_TTL_MS", 2592000000, 1000, 31536000000),
@@ -175,7 +182,7 @@ func (r *Resolver) Start(pin game.Pin) *Lookup {
 		defer cancel()
 		var p *Place
 		var valid bool
-		if r.key != "" || r.wait(ctx, at) {
+		if r.key != "" || (r.wait(ctx, at) && (r.allow == nil || r.allow(ctx))) {
 			p, valid = r.fetch(ctx, pin)
 		}
 		r.mu.Lock()

@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/cluster"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/game"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/session"
 )
@@ -24,15 +26,18 @@ const (
 )
 
 type Server struct {
-	origin   string
-	limit    int
-	sessions *session.Manager
-	rules    game.Rules
-	ai       AIOptions
-	monitor  bool
+	origin    string
+	limit     int
+	sessions  *session.Manager
+	rules     game.Rules
+	ai        AIOptions
+	monitor   bool
+	node      *cluster.Node
+	retention time.Duration
 
 	mu      sync.Mutex
 	clients map[string]*client
+	peers   int
 	rooms   map[string]*room
 	queue   matchQueue
 	done    chan struct{}
@@ -79,6 +84,16 @@ func (s *Server) Close() {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.node != nil {
+		if !s.node.Healthy() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, peerPath) {
+			s.servePeer(w, r)
+			return
+		}
+	}
 	if r.URL.Path != "/socket.io/" && r.URL.Path != "/socket.io" {
 		http.NotFound(w, r)
 		return
@@ -105,6 +120,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sid != "" {
+		if s.node != nil && transport == "polling" {
+			owner, _, ok := strings.Cut(sid, ".")
+			if ok && owner != s.node.ID {
+				s.forwardPoll(w, r, owner)
+				return
+			}
+		}
 		s.mu.Lock()
 		c := s.clients[sid]
 		s.mu.Unlock()
@@ -156,23 +178,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type client struct {
-	server     *Server
-	sid        string // private Engine.IO transport ID
-	id         string // public socket ID
-	ws         *websocket.Conn
-	ctx        context.Context
-	cancel     context.CancelFunc
-	out        chan string
-	pong       chan struct{}
-	polling    atomic.Bool
-	input      sync.Mutex
-	connected  atomic.Bool
-	player     game.PlayerID // bound once, under input
-	current    atomic.Pointer[room]
-	superseded atomic.Bool
+	server       *Server
+	sid          string // private Engine.IO transport ID
+	id           string // public socket ID
+	ws           *websocket.Conn
+	ctx          context.Context
+	cancel       context.CancelFunc
+	out          chan string
+	pong         chan struct{}
+	polling      atomic.Bool
+	input        sync.Mutex
+	receiving    atomic.Bool
+	peer         bool            // private connection from a gateway
+	link         *websocket.Conn // outbound connection to a remote owner, guarded by input
+	watching     bool
+	watchRunning bool
+	connected    atomic.Bool
+	player       game.PlayerID // bound once, under input
+	current      atomic.Pointer[room]
+	superseded   atomic.Bool
 }
 
 func (s *Server) register(ws *websocket.Conn) *client {
+	return s.registerSocket(ws, "", "")
+}
+
+func (s *Server) registerSocket(ws *websocket.Conn, id string, player game.PlayerID) *client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
@@ -180,15 +211,29 @@ func (s *Server) register(ws *websocket.Conn) *client {
 		return nil
 	default:
 	}
-	if len(s.clients) >= s.limit {
+	// A host at its public connection limit still needs to attach remote
+	// opponents. Bound the two pools independently.
+	if (id == "" && len(s.clients)-s.peers >= s.limit) || (id != "" && s.peers >= s.limit) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &client{server: s, sid: randomID(), id: randomID(), ws: ws, ctx: ctx, cancel: cancel, out: make(chan string, 64), pong: make(chan struct{}, 1)}
+	if s.node != nil {
+		c.sid = s.node.ID + "." + c.sid
+	}
+	if id != "" {
+		s.peers++
+		c.peer = true
+		c.id = id
+		c.player = player
+		c.connected.Store(true)
+	}
 	s.clients[c.sid] = c
 	if ws != nil {
 		s.wg.Add(1) // WebSocket reader in ServeHTTP
-		c.out <- c.openPacket()
+		if !c.peer {
+			c.out <- c.openPacket()
+		}
 	}
 	s.wg.Add(1)
 	go c.run()
@@ -203,8 +248,18 @@ func (c *client) remove() {
 	c.input.Lock()
 	defer c.input.Unlock()
 	s := c.server
+	c.unlink()
+	if c.watching {
+		c.watching = false
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, _ = s.node.Decide(ctx, "disconnect", cluster.Ticket{ID: c.player, Socket: c.id}, "", "", 0, reconnectGrace)
+		cancel()
+	}
 	s.mu.Lock()
 	delete(s.clients, c.sid)
+	if c.peer {
+		s.peers--
+	}
 	s.queue.disconnect(c, time.Now())
 	s.mu.Unlock()
 	if r := c.current.Load(); r != nil {

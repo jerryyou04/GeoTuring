@@ -49,6 +49,10 @@ func (s *Server) enter(c *client, p payload, op string) {
 	if c.player == "" {
 		c.player = p.PlayerID
 	}
+	if s.node != nil {
+		c.arrive(op, p)
+		return
+	}
 
 	s.mu.Lock()
 	select {
@@ -162,6 +166,10 @@ func (s *Server) joinLocked(c *client, p payload, e *entry, wantAI bool, now tim
 // keeps a reconnect from overtaking creation while start sends the initial
 // snapshots outside the server lock.
 func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room {
+	return s.openGameLocked(randomID(), first, second, model)
+}
+
+func (s *Server) openGameLocked(id string, first, second *entry, model game.ModelFamily) *room {
 	players := [2]game.Player{
 		{ID: first.player, Kind: game.Human, Location: &first.location},
 		{ID: "ai", Kind: game.AI, Model: model},
@@ -171,7 +179,7 @@ func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room 
 		players[1] = game.Player{ID: second.player, Kind: game.Human, Location: &second.location}
 		requester = second
 	}
-	match, err := s.sessions.Create(game.Setup{ID: randomID(), Players: players, First: players[rand.IntN(2)].ID, Rules: s.rules})
+	match, err := s.sessions.Create(game.Setup{ID: id, Players: players, First: players[rand.IntN(2)].ID, Rules: s.rules})
 	if err != nil {
 		requester.client.emit("queue:error", object{"code": "unavailable", "message": "Unable to open another round."})
 		return nil
@@ -189,7 +197,9 @@ func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room 
 			continue
 		}
 		r.players[e.player] = &seat{client: e.client, since: e.since}
-		e.client.current.Store(r)
+		if e.client != nil {
+			e.client.current.Store(r)
+		}
 	}
 	s.rooms[match.ID()] = r
 	s.wg.Add(1)
@@ -199,6 +209,9 @@ func (s *Server) openLocked(first, second *entry, model game.ModelFamily) *room 
 func (s *Server) start(r *room) {
 	for id, seat := range r.players {
 		c := seat.client
+		if c == nil {
+			continue
+		}
 		c.status("found", 2, seat.since)
 		v, err := r.session.View(c.ctx, id)
 		if err == nil {
@@ -214,14 +227,19 @@ func (s *Server) start(r *room) {
 
 func (s *Server) pump(r *room) {
 	defer s.wg.Done()
+	if s.node != nil {
+		defer s.releaseGame(r, true)
+	}
 	defer func() {
 		s.mu.Lock()
 		delete(s.rooms, r.session.ID())
 		s.mu.Unlock()
 		r.mu.Lock()
 		for _, seat := range r.players {
-			if seat.client != nil {
-				seat.client.current.CompareAndSwap(r, nil)
+			if c := seat.client; c != nil && c.current.CompareAndSwap(r, nil) && c.peer {
+				// Retention ended. Release the private hop while keeping
+				// the browser connected to its original gateway.
+				c.offer("1")
 			}
 		}
 		r.mu.Unlock()
@@ -235,6 +253,9 @@ func (s *Server) pump(r *room) {
 			if !ok {
 				return
 			}
+			if s.node != nil && (u.Phase == game.Completed || u.Phase == game.Aborted) {
+				s.releaseGame(r, u.Phase == game.Aborted)
+			}
 			r.forward(u)
 			if u.AI != nil {
 				s.dispatchAI(r, u.AI, u.Events[len(u.Events)-1].At)
@@ -246,6 +267,7 @@ func (s *Server) pump(r *room) {
 // A seat outlives its current network connection. The revision is the most
 // recent batch already represented by a reconnect snapshot.
 type seat struct {
+	attached bool
 	pending  [2]*geo.Lookup
 	since    time.Time
 	client   *client

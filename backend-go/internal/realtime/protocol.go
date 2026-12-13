@@ -88,9 +88,11 @@ func (c *client) sendJSON(prefix string, data []any) {
 }
 
 func (c *client) receive(body string) bool {
-	if !c.input.TryLock() {
+	if !c.receiving.CompareAndSwap(false, true) {
 		return false
 	}
+	defer c.receiving.Store(false)
+	c.input.Lock()
 	defer c.input.Unlock()
 	if c.ctx.Err() != nil || !utf8.ValidString(body) {
 		return false
@@ -183,14 +185,30 @@ func decodeEvent(raw string) (name, id string, p payload, ok bool) {
 }
 
 func (c *client) handle(name, id string, p payload) {
+	if c.server.node != nil && !c.server.node.Healthy() {
+		c.cancel()
+		return
+	}
 	switch name {
 	case "clock:sync":
 		c.ack(id, object{"serverNow": time.Now().UnixMilli()})
 	case "queue:join", "queue:test_ai", "session:resume":
-		c.server.enter(c, p, name)
+		if !c.peer {
+			c.server.enter(c, p, name)
+		}
 	case "queue:leave":
+		if c.server.node != nil {
+			if c.watching {
+				c.arrive("leave", payload{})
+			}
+			return
+		}
 		c.server.leave(c)
 	case "chat:message", "round:lock", "guess:submit":
+		if c.link != nil {
+			c.forwardCommand(name, id, p)
+			return
+		}
 		r := c.current.Load()
 		if r == nil || p.SessionID != r.session.ID() {
 			c.reject(name, id, p, "session_unavailable", "This chat is no longer active.")

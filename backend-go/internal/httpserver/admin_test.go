@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,9 @@ import (
 
 type fakeMonitor struct{}
 
-func (fakeMonitor) AdminSnapshot() any { return map[string]int{"generatedAt": 123} }
+func (fakeMonitor) Rooms(context.Context) (any, error) {
+	return map[string]int{"generatedAt": 123}, nil
+}
 
 func TestAdminRoutes(t *testing.T) {
 	const origin = "https://play.example"

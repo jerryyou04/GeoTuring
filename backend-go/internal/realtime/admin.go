@@ -141,9 +141,16 @@ func (r *room) snapshot() object {
 	return room
 }
 
+type roomSnapshot struct {
+	GeneratedAt int64    `json:"generatedAt"`
+	Waiting     []object `json:"waiting"`
+	Rooms       []object `json:"rooms"`
+	Instances   int      `json:"instances,omitempty"`
+}
+
 // AdminSnapshot takes a short registry snapshot before accessing any room.
 // No room lock, JSON encoding or game-owner call runs under the registry lock.
-func (s *Server) AdminSnapshot() any {
+func (s *Server) AdminSnapshot() roomSnapshot {
 	s.mu.Lock()
 	rooms := make([]*room, 0, len(s.rooms))
 	for _, r := range s.rooms {
@@ -172,5 +179,5 @@ func (s *Server) AdminSnapshot() any {
 	for _, r := range rooms {
 		live = append(live, r.snapshot())
 	}
-	return object{"generatedAt": time.Now().UnixMilli(), "waiting": queue, "rooms": live}
+	return roomSnapshot{GeneratedAt: time.Now().UnixMilli(), Waiting: queue, Rooms: live}
 }

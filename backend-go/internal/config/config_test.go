@@ -2,9 +2,31 @@ package config
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestClusterSettings(t *testing.T) {
+	env := map[string]string{"CLUSTER_REDIS_URL": "redis://localhost:6379/1", "CLUSTER_ADVERTISE_URL": "https://replica.internal:3001", "CLUSTER_SECRET": strings.Repeat("x", 32)}
+	get := func(k string) string { return env[k] }
+	if cfg, err := load(get); err != nil || cfg.Cluster.AdvertiseURL != env["CLUSTER_ADVERTISE_URL"] {
+		t.Fatal("valid settings rejected")
+	}
+	for k, v := range env {
+		delete(env, k)
+		if _, err := load(get); err == nil {
+			t.Fatal("accepted missing", k)
+		}
+		env[k] = v
+	}
+	for _, bad := range []string{"https://a/path", "https://user:pass@a", "ws://a", "https://a?query=1", "https://a/", "localhost:3001"} {
+		env["CLUSTER_ADVERTISE_URL"] = bad
+		if _, err := load(get); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
 
 func TestLoadDefaultsAndOverrides(t *testing.T) {
 	tests := []struct {

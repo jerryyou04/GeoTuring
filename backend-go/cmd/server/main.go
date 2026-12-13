@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/ai"
+	"github.com/jerryyou04/GeoTuring/backend-go/internal/cluster"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/config"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/geo"
 	"github.com/jerryyou04/GeoTuring/backend-go/internal/httpserver"
@@ -19,13 +20,13 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(""); err != nil {
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("server stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(host string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("configuration: %w", err)
@@ -44,7 +45,24 @@ func run() error {
 		}
 	}()
 	logger.Info("storage configured", "history", storage.HistoryEnabled(), "leaderboard", storage.LeaderboardEnabled())
-	places := geo.New(os.Getenv)
+	node, err := cluster.Open(ctx, cfg.Cluster)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	var allow func(context.Context) bool
+	if node != nil {
+		allow = node.AllowLookup
+		logger.Info("joined cluster", "node", node.ID)
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-node.Done():
+				stop()
+			}
+		}()
+	}
+	places := geo.NewWithLimit(os.Getenv, allow)
 	defer places.Close()
 	logger.Info("optional services configured", "geocoding", places != nil, "admin", cfg.AdminPath != "")
 	sessions, err := session.NewManagerWithServices(cfg.MaxSessions, cfg.ResultRetention, storage.Recorder(), places)
@@ -61,17 +79,21 @@ func run() error {
 	options := opponents.Options()
 	logger.Info("AI opponents configured", "enabled", options.Jobs != nil, "guesses", options.GuessEnabled)
 	sockets := realtime.New(cfg.FrontendOrigin, cfg.MaxConnections, sessions, options, cfg.AdminPath != "")
+	sockets.Join(node, cfg.ResultRetention)
 	defer sockets.Close()
 	server := httpserver.New(cfg, sockets, storage)
 	server.RegisterOnShutdown(sockets.Close)
 	server.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelError)
-	listener, err := net.Listen("tcp", server.Addr)
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, cfg.Port))
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	logger.Info("GeoTuring Go backend listening", "address", listener.Addr().String())
 	if err := httpserver.Serve(ctx, server, listener, cfg.ShutdownTimeout); err != nil {
 		return err
+	}
+	if node != nil && !node.Healthy() {
+		return cluster.ErrUnavailable
 	}
 	logger.Info("GeoTuring Go backend stopped")
 	return nil

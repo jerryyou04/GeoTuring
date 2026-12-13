@@ -18,6 +18,10 @@ func (r *room) detach(c *client) {
 }
 
 func (r *room) resume(c *client) {
+	r.attach(c, false)
+}
+
+func (r *room) attach(c *client, initial bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	seat := r.players[c.player]
@@ -27,6 +31,13 @@ func (r *room) resume(c *client) {
 	}
 	if c.superseded.Load() {
 		c.resumeFailed("superseded")
+		return
+	}
+	// The original waiter may learn of its match after another socket has
+	// already recovered the seat. Never supersede that newer attachment.
+	if initial && (seat.client != nil || seat.attached) {
+		c.superseded.Store(true)
+		c.emit("session:superseded", object{"sessionId": r.session.ID()})
 		return
 	}
 	v, rev, err := r.session.Snapshot(c.ctx, c.player)
@@ -39,11 +50,19 @@ func (r *room) resume(c *client) {
 		old.emit("session:superseded", object{"sessionId": r.session.ID()})
 	}
 	seat.client = c
+	seat.attached = true
 	if r.admin != nil {
 		r.admin.people[c.player].socket = c.id
 	}
 	seat.revision = rev
 	c.current.Store(r)
+	if initial {
+		c.status("found", 2, seat.since)
+		c.emit("session:created", created(v.State))
+		if v.Phase == game.Created {
+			return
+		}
+	}
 	c.emit("session:resumed", resumed(v))
 	if v.Phase == game.Guessing || v.Phase == game.Completed {
 		c.emit("round:locked", locked(v.State, "The chat is locked. Make your final read."))

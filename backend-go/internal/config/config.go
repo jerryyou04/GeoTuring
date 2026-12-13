@@ -24,6 +24,17 @@ type Config struct {
 	ResultRetention time.Duration
 	AdminPath       string
 	adminHash       [32]byte
+	Cluster         Cluster
+}
+
+type Cluster struct {
+	RedisURL, AdvertiseURL, Secret string
+}
+
+// Cluster replicas must agree on both the deployment secret and the admin
+// credentials. Single-process tokens still use a random per-process key.
+func (c Config) AdminSigningKey() [32]byte {
+	return sha256.Sum256([]byte("admin\x00" + c.Cluster.Secret + "\x00" + c.AdminPath + "\x00" + string(c.adminHash[:])))
 }
 
 var adminSlug = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
@@ -48,6 +59,14 @@ func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Port:           value("PORT", "3001"),
 		FrontendOrigin: value("FRONTEND_URL", "http://localhost:5173"),
+		Cluster:        Cluster{RedisURL: value("CLUSTER_REDIS_URL", ""), AdvertiseURL: value("CLUSTER_ADVERTISE_URL", ""), Secret: value("CLUSTER_SECRET", "")},
+	}
+	if c := cfg.Cluster; c != (Cluster{}) {
+		u, err := url.Parse(c.AdvertiseURL)
+		if c.RedisURL == "" || len(c.Secret) < 32 || err != nil || u.Hostname() == "" ||
+			(u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Scheme+"://"+u.Host != c.AdvertiseURL {
+			return Config{}, fmt.Errorf("cluster mode requires CLUSTER_REDIS_URL, a private HTTP(S) origin in CLUSTER_ADVERTISE_URL and at least 32 bytes in CLUSTER_SECRET")
+		}
 	}
 	if slug := value("ADMIN_URL", ""); slug != "" {
 		if !adminSlug.MatchString(slug) || strings.EqualFold(slug, "history") || strings.EqualFold(slug, "leaderboard") {

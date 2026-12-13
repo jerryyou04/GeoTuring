@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,10 +26,12 @@ var (
 	adminRead  = regexp.MustCompile("^/admin/[a-zA-Z0-9_-]{1,128}/(rooms|history)$")
 )
 
-type roomMonitor interface{ AdminSnapshot() any }
+type roomMonitor interface {
+	Rooms(context.Context) (any, error)
+}
 
 // Keep the existing 64-character token format without a growing token map.
-// A fresh process key invalidates outstanding logins on restart.
+// Single-process keys rotate on restart. Replicas share a signing key.
 type adminKey [32]byte
 
 func (k adminKey) signature(data []byte) []byte {
@@ -58,7 +61,11 @@ func (k adminKey) valid(header string, now time.Time) bool {
 
 func registerAdmin(mux *http.ServeMux, cfg config.Config, db *store.Store, monitor roomMonitor) {
 	var key adminKey
-	rand.Read(key[:])
+	if cfg.Cluster.RedisURL != "" {
+		key = cfg.AdminSigningKey()
+	} else {
+		rand.Read(key[:])
+	}
 	protect := func(fn http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !key.valid(r.Header.Get("Authorization"), time.Now()) {
@@ -89,7 +96,12 @@ func registerAdmin(mux *http.ServeMux, cfg config.Config, db *store.Store, monit
 			writeJSON(w, 503, map[string]string{"error": "rooms_unavailable"})
 			return
 		}
-		writeJSON(w, 200, monitor.AdminSnapshot())
+		data, err := monitor.Rooms(r.Context())
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": "rooms_unavailable"})
+			return
+		}
+		writeJSON(w, 200, data)
 	}))
 	mux.HandleFunc("GET "+cfg.AdminPath+"/history", protect(func(w http.ResponseWriter, r *http.Request) {
 		if !db.HistoryEnabled() {

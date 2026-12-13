@@ -35,6 +35,12 @@ func TestBrowserClient(t *testing.T) {
 }
 
 func TestBrowserClientFallback(t *testing.T) {
+	s := scriptedServer(t)
+	runBrowserClient(t, s, "fallback")
+}
+
+func scriptedServer(t *testing.T) *Server {
+	t.Helper()
 	s, jobs := queueServer(t, 6, minWait)
 	s.rules.Countdown = 100 * time.Millisecond
 	stopped := make(chan struct{})
@@ -55,13 +61,21 @@ func TestBrowserClientFallback(t *testing.T) {
 			}
 		}
 	}()
-	defer func() { s.Close(); <-stopped }()
-	runBrowserClient(t, s, "fallback")
+	t.Cleanup(func() { s.Close(); <-stopped })
+	return s
 }
 
 // Use the application's real Socket.IO dependency and the production HTTP
 // routing. No running services or API credentials are required.
 func runBrowserClient(t *testing.T, s *Server, scenario string) {
+	t.Helper()
+	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s, nil).Handler)
+	defer h.Close()
+	defer s.Close()
+	driveBrowser(t, scenario, h.URL, h.URL)
+}
+
+func driveBrowser(t *testing.T, scenario, url, other string) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -74,10 +88,7 @@ func runBrowserClient(t *testing.T, s *Server, scenario string) {
 	if err := probe.Run(); err != nil {
 		t.Skip("install frontend dependencies to run Socket.IO integration test")
 	}
-	h := httptest.NewServer(httpserver.New(config.Config{FrontendOrigin: origin}, s, nil).Handler)
-	defer h.Close()
-	defer s.Close()
-	cmd := exec.CommandContext(ctx, node, "testdata/browser.cjs", h.URL, origin, scenario)
+	cmd := exec.CommandContext(ctx, node, "testdata/browser.cjs", url, origin, scenario, other)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("client failed: %v\n%s", err, output)

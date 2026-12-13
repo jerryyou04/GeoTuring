@@ -52,6 +52,8 @@ The [Go backend](backend-go/README.md) supports human matches, queue recovery,
 [place labels](backend-go/README.md#place-labels),
 [PostgreSQL history and Redis rankings](backend-go/README.md#history-and-leaderboard)
 and the [admin console](backend-go/README.md#admin-console).
+Optional [cluster mode](backend-go/README.md#cluster-mode) lets multiple Go
+servers share matchmaking, reconnects and the admin view.
 It runs on port `3001` with the existing frontend. See the [local play
 instructions](backend-go/README.md#play-a-local-human-round) to opt in.
 Production and the default frontend configuration still use the Node backend
